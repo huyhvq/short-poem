@@ -1,6 +1,9 @@
 # Secrets — never commit
 .env
 
+# Windows metadata
+*:Zone.Identifier
+
 # Windows NTFS alternate-data-stream junk
 *:Zone.Identifier
 

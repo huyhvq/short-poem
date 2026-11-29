@@ -2,7 +2,7 @@
 
 Biến một bài thơ ngắn tiếng Việt (4–8 **Dòng**) thành audio đọc chậm, trầm, có **Dẫn thơ**, nhiều **Take**, chấm điểm và mix nhạc nền.
 
-> Trạng thái: **M1 scaffold** — đã có `normalize` + TTS provider (Gemini direct) + CLI + `audition`, chạy trong Docker. Scoring/mix/UI là các milestone sau.
+> Trạng thái: **M1 done** — pipeline normalize → TTS Gemini direct → Take → manifest đã chạy thật. M2 (ASR + Score) đang triển khai; Mix/API/UI theo ticket trong `.scratch/short-poem/issues/`.
 
 ## Chạy bằng Docker
 
@@ -74,6 +74,7 @@ python -m pipeline.render poem.txt --takes 3 --fake
 ## Tài liệu
 
 - `docs/spec.md` — spec hiện hành (source of truth)
+- `.scratch/short-poem/issues/` — ticket triển khai M2–M5 (blocked-by + acceptance criteria)
 - `docs/adr/` — quyết định kiến trúc (0001–0009)
 - `GLOSSARY.md` — từ vựng domain
 - `docs/research/gemini-direct-api.md` — fact check Gemini API (verified 2026-11-29)
