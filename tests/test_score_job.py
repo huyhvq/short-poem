@@ -91,6 +91,50 @@ async def test_score_job_reuses_transcript(tmp_path):
     assert (job / "asr" / "take1.json").exists()
 
 
+async def test_score_job_cost_log_records_asr_attempts(tmp_path):
+    job = _make_job(tmp_path)
+    asr = FakeASRProvider(transcript=TRANSCRIPT, cost_usd=0.002)
+    await score_job(
+        job,
+        asr_provider=asr,
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+
+    entries = [
+        json.loads(line)
+        for line in (job / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 1
+    assert entries[0]["stage"] == "asr"
+    assert entries[0]["attempt"] == 0
+    assert entries[0]["status"] == 200
+    assert entries[0]["cost_usd"] == pytest.approx(0.002)
+    assert entries[0]["error"] == ""
+
+
+async def test_score_job_cost_log_records_failed_asr_attempt(tmp_path):
+    job = _make_job(tmp_path)
+    asr = FakeASRProvider(fail_on={1: RuntimeError("asr down")})
+    await score_job(
+        job,
+        asr_provider=asr,
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+
+    entries = [
+        json.loads(line)
+        for line in (job / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 1
+    assert entries[0]["stage"] == "asr"
+    assert entries[0]["status"] == 0
+    assert entries[0]["error"] == "asr down"
+
+
 async def test_score_job_unscored_when_asr_fails(tmp_path):
     job = _make_job(tmp_path)
     asr = FakeASRProvider(fail_on={1: RuntimeError("asr down")})

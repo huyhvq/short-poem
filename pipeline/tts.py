@@ -29,50 +29,45 @@ from .retry import (  # re-export để `pipeline.tts.ProviderHTTPError` vẫn d
     quota_message,
 )
 from .types import AudioResult, Cost, TTSCapabilities
-
-
-def _usage_tokens(meta: Any) -> tuple[int, int]:
-    if not meta:
-        return 0, 0
-    in_tok = (
-        meta.get("promptTokenCount")
-        or meta.get("input_tokens")
-        or meta.get("inputTokenCount")
-        or meta.get("prompt_token_count")
-        or meta.get("input_token_count")
-        or 0
-    )
-    out_tok = (
-        meta.get("candidatesTokenCount")
-        or meta.get("output_tokens")
-        or meta.get("outputTokenCount")
-        or meta.get("candidates_token_count")
-        or meta.get("output_token_count")
-        or 0
-    )
-    return int(in_tok), int(out_tok)
+from .usage import has_usage_tokens, usage_tokens
 
 
 def estimate_cost(usage: Any, duration_s: float, pricing: dict) -> Cost:
     """Cost = usage × bảng giá; fallback audio = 25 token/giây (verified)."""
-    in_tok, out_tok = _usage_tokens(usage)
+    in_tok, out_tok = usage_tokens(usage)
+    tok_per_s = pricing.get("audio_tokens_per_second", 25)
+    fallback_audio = False
+    if out_tok == 0 and duration_s > 0:
+        out_tok = int(duration_s * tok_per_s)
+        fallback_audio = True
     if in_tok or out_tok:
         usd = (
             in_tok / 1e6 * pricing.get("input_usd_per_1m", 0.0)
             + out_tok / 1e6 * pricing.get("output_usd_per_1m", 0.0)
         )
-        return Cost(usd=usd, source="estimated-from-usage", input_tokens=in_tok, output_tokens=out_tok)
+        detail = {"note": "audio 25 token/giây"} if fallback_audio else {}
+        return Cost(
+            usd=usd,
+            source="estimated-from-usage",
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            detail=detail,
+        )
 
-    tok_per_s = pricing.get("audio_tokens_per_second", 25)
-    out_tok = int(duration_s * tok_per_s)
-    usd = out_tok / 1e6 * pricing.get("output_usd_per_1m", 0.0)
     return Cost(
-        usd=usd,
+        usd=0.0,
         source="estimated-from-usage",
         input_tokens=0,
-        output_tokens=out_tok,
-        detail={"note": "audio 25 token/giây"},
+        output_tokens=0,
+        detail={"note": "không có usage và duration"},
     )
+
+
+def _attach_attempt_costs(attempts, pricing: dict) -> None:
+    """Gán cost cho attempt fail nếu response lỗi có usage (không có duration)."""
+    for attempt in attempts:
+        if attempt.cost is None and has_usage_tokens(attempt.usage):
+            attempt.cost = estimate_cost(attempt.usage, 0.0, pricing)
 
 
 def extract_audio_b64(data: dict) -> str:
@@ -146,7 +141,13 @@ class GeminiTTSProvider(TTSProvider):
         url = f"{self.base_url}/v1beta/interactions"
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-            resp = await post_with_retry(client, url, payload, headers, sleep_fn=self.sleep_fn)
+            try:
+                resp, attempts = await post_with_retry(
+                    client, url, payload, headers, sleep_fn=self.sleep_fn
+                )
+            except ProviderHTTPError as exc:
+                _attach_attempt_costs(exc.attempts, self.pricing)
+                raise
 
         data = resp.json()
         wav = base64.b64decode(extract_audio_b64(data))
@@ -156,6 +157,10 @@ class GeminiTTSProvider(TTSProvider):
         usage = data.get("usageMetadata") or data.get("usage")
         cost = estimate_cost(usage, duration, self.pricing)
         request_id = data.get("responseId") or data.get("id") or ""
+        if attempts:
+            _attach_attempt_costs(attempts[:-1], self.pricing)
+            attempts[-1].cost = cost
+            attempts[-1].request_id = request_id or attempts[-1].request_id
         return AudioResult(
             audio=pcm,
             format="pcm",
@@ -166,6 +171,7 @@ class GeminiTTSProvider(TTSProvider):
             cost=cost,
             request_id=request_id,
             raw=data,
+            attempts=attempts,
         )
 
 

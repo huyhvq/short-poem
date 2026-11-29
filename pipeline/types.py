@@ -43,6 +43,19 @@ class Cost:
 
 
 @dataclass
+class AttemptRecord:
+    """Một lần gọi provider (kể cả fail), dùng cho cost log của Job."""
+
+    attempt: int
+    status: int  # HTTP status; 0 = timeout
+    request_id: str = ""
+    usage: dict[str, Any] = field(default_factory=dict)
+    cost: Cost | None = None
+    error: str = ""
+    retry_delay_s: float | None = None
+
+
+@dataclass
 class AudioResult:
     audio: bytes          # PCM canonical 24 kHz mono s16le (đã bỏ header WAV)
     format: str           # "pcm"
@@ -53,6 +66,7 @@ class AudioResult:
     cost: Cost
     request_id: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    attempts: list[AttemptRecord] = field(default_factory=list)
 
 
 @dataclass
@@ -62,6 +76,7 @@ class TranscriptResult:
     request_id: str = ""
     words: list[dict] = field(default_factory=list)  # {text, start, end}
     raw: dict[str, Any] = field(default_factory=dict)
+    attempts: list[AttemptRecord] = field(default_factory=list)
 
 
 @dataclass

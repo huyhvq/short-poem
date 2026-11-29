@@ -88,6 +88,40 @@ async def test_transcribe_request_shape_and_parse():
     assert result.cost.output_tokens == 42
 
 
+async def test_transcribe_records_successful_attempt():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "steps": [{"content": [{"text": "trăm năm", "annotations": []}]}],
+                "usage": {"total_input_tokens": 515, "total_output_tokens": 42},
+                "id": "asr-1",
+            },
+        )
+
+    result = await _provider(handler).transcribe(bytes(1000), SAMPLE_RATE)
+
+    assert len(result.attempts) == 1
+    attempt = result.attempts[0]
+    assert attempt.status == 200
+    assert attempt.request_id == "asr-1"
+    assert attempt.usage["total_input_tokens"] == 515
+    assert attempt.cost is not None
+    assert attempt.cost.usd == pytest.approx(result.cost.usd)
+
+
+async def test_transcribe_failed_attempt_attached_to_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"code": 403}})
+
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        await _provider(handler).transcribe(bytes(1000), SAMPLE_RATE)
+
+    assert len(exc_info.value.attempts) == 1
+    assert exc_info.value.attempts[0].status == 403
+    assert exc_info.value.attempts[0].error
+
+
 async def test_transcribe_fail_fast_on_403():
     calls = {"n": 0}
 

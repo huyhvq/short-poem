@@ -5,7 +5,26 @@ Dùng ở test pipeline/CLI và có thể chạy `--fake` để thử luồng no
 from __future__ import annotations
 
 from .provider import ASRProvider, TTSProvider, register_asr, register_tts
-from .types import ASRCapabilities, AudioResult, Cost, TranscriptResult, TTSCapabilities
+from .retry import ProviderHTTPError
+from .types import (
+    ASRCapabilities,
+    AttemptRecord,
+    AudioResult,
+    Cost,
+    TranscriptResult,
+    TTSCapabilities,
+)
+
+
+def _raise_failure(exc: Exception) -> None:
+    """Raise một ProviderHTTPError mới, không mutate exception gốc trong fail_on."""
+    status = int(getattr(exc, "status", 0) or 0)
+    error = str(exc)
+    attempts = list(getattr(exc, "attempts", []) or [])
+    if not attempts:
+        attempts = [AttemptRecord(attempt=0, status=status, error=error)]
+    raised = ProviderHTTPError(status, error, getattr(exc, "body", None), attempts=attempts)
+    raise raised
 
 
 class FakeTTSProvider(TTSProvider):
@@ -37,7 +56,7 @@ class FakeTTSProvider(TTSProvider):
         self.calls.append((text, voice, style))
         call_no = len(self.calls)
         if call_no in self.fail_on:
-            raise self.fail_on[call_no]
+            _raise_failure(self.fail_on[call_no])
         n_frames = int(self.duration_s * self.sample_rate)
         pcm = bytes(n_frames * 2)  # im lặng, mono 16-bit
         cost = Cost(
@@ -54,6 +73,15 @@ class FakeTTSProvider(TTSProvider):
             duration_s=self.duration_s,
             cost=cost,
             request_id=f"fake-{call_no}",
+            attempts=[
+                AttemptRecord(
+                    attempt=0,
+                    status=200,
+                    request_id=f"fake-{call_no}",
+                    usage={"total_output_tokens": int(self.duration_s * 25)},
+                    cost=cost,
+                )
+            ],
         )
 
 
@@ -83,13 +111,21 @@ class FakeASRProvider(ASRProvider):
         self.calls.append((len(audio), sample_rate))
         call_no = len(self.calls)
         if call_no in self.fail_on:
-            raise self.fail_on[call_no]
+            _raise_failure(self.fail_on[call_no])
         cost = Cost(usd=self.cost_usd, source="estimated-from-usage")
         return TranscriptResult(
             text=self.transcript,
             words=list(self.words),
             cost=cost,
             request_id=f"fake-asr-{call_no}",
+            attempts=[
+                AttemptRecord(
+                    attempt=0,
+                    status=200,
+                    request_id=f"fake-asr-{call_no}",
+                    cost=cost,
+                )
+            ],
         )
 
 

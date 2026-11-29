@@ -56,6 +56,45 @@ def build_provider(config: Config, *, fake: bool = False) -> TTSProvider:
     raise KeyError(f"TTS provider chưa hỗ trợ: {name!r}")
 
 
+def _tts_attempt_entries(
+    attempts,
+    *,
+    provider_name: str,
+    model: str,
+    voice: str,
+    take_index: int,
+    take_id: str,
+) -> list[dict]:
+    entries = []
+    for attempt in attempts:
+        cost = attempt.cost
+        entries.append(
+            {
+                "stage": "tts",
+                "provider": provider_name,
+                "model": model,
+                "voice": voice,
+                "take_index": take_index,
+                "take_id": take_id,
+                "cached": False,
+                "attempt": attempt.attempt,
+                "status": attempt.status,
+                "request_id": attempt.request_id,
+                "cost_usd": cost.usd if cost else 0.0,
+                "cost_source": cost.source if cost else "",
+                "error": attempt.error,
+                "usage": attempt.usage,
+            }
+        )
+    return entries
+
+
+def _write_cost_log(job_dir: Path, cost_log: list[dict]) -> None:
+    with (job_dir / "cost_log.jsonl").open("a", encoding="utf-8") as log:
+        for entry in cost_log:
+            log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 async def render_takes(
     provider: TTSProvider,
     speech_text: str,
@@ -68,22 +107,103 @@ async def render_takes(
     run_nonce: str,
     provider_name: str,
     model: str,
+    cost_log: list[dict] | None = None,
 ) -> list[TakeRecord]:
     sem = asyncio.Semaphore(max(1, concurrency))
 
     async def one(index: int) -> TakeRecord:
         async with sem:
             tid = take_id(provider_name, model, voice, style, speech_text, {}, index, run_nonce)
+            common = {
+                "provider_name": provider_name,
+                "model": model,
+                "voice": voice,
+                "take_index": index,
+                "take_id": tid,
+            }
             if cache is not None:
                 cached = cache.get(tid)
                 if cached is not None:
+                    if cost_log is not None:
+                        cost_log.append(
+                            {
+                                "stage": "tts",
+                                "provider": provider_name,
+                                "model": model,
+                                "voice": voice,
+                                "take_index": index,
+                                "take_id": tid,
+                                "cached": True,
+                                "attempt": -1,
+                                "status": 0,
+                                "request_id": cached.request_id,
+                                "cost_usd": 0.0,
+                                "cost_source": "",
+                                "error": "",
+                                "usage": {},
+                            }
+                        )
                     return TakeRecord(index, tid, cached, cached=True)
-            result = await provider.synthesize(speech_text, voice, style)
+            try:
+                result = await provider.synthesize(speech_text, voice, style)
+            except Exception as exc:
+                if cost_log is not None:
+                    attempts = getattr(exc, "attempts", [])
+                    if attempts:
+                        cost_log.extend(_tts_attempt_entries(attempts, **common))
+                    else:
+                        cost_log.append(
+                            {
+                                "stage": "tts",
+                                "provider": provider_name,
+                                "model": model,
+                                "voice": voice,
+                                "take_index": index,
+                                "take_id": tid,
+                                "cached": False,
+                                "attempt": 0,
+                                "status": 0,
+                                "request_id": "",
+                                "cost_usd": 0.0,
+                                "cost_source": "",
+                                "error": str(exc),
+                                "usage": {},
+                            }
+                        )
+                raise
             if cache is not None:
                 cache.put(tid, result)
+            if cost_log is not None:
+                if result.attempts:
+                    cost_log.extend(_tts_attempt_entries(result.attempts, **common))
+                else:
+                    cost_log.append(
+                        {
+                            "stage": "tts",
+                            "provider": provider_name,
+                            "model": model,
+                            "voice": voice,
+                            "take_index": index,
+                            "take_id": tid,
+                            "cached": False,
+                            "attempt": 0,
+                            "status": 200,
+                            "request_id": result.request_id,
+                            "cost_usd": result.cost.usd,
+                            "cost_source": result.cost.source,
+                            "error": "",
+                            "usage": {},
+                        }
+                    )
             return TakeRecord(index, tid, result, cached=False)
 
-    return await asyncio.gather(*(one(i) for i in range(takes)))
+    results = await asyncio.gather(*(one(i) for i in range(takes)), return_exceptions=True)
+    records: list[TakeRecord] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        records.append(result)
+    return records
 
 
 async def run_job(
@@ -104,19 +224,6 @@ async def run_job(
 ):
     norm = normalize(poem_text, title=title, author=author, capabilities=provider.capabilities)
     run_nonce = run_nonce or secrets.token_hex(8)
-    records = await render_takes(
-        provider,
-        norm.speech_text,
-        voice=voice,
-        style=style,
-        takes=takes,
-        concurrency=concurrency,
-        cache=cache,
-        run_nonce=run_nonce,
-        provider_name=provider_name,
-        model=model,
-    )
-
     job_dir = Path(job_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
     (job_dir / "speech_text.txt").write_text(norm.speech_text, encoding="utf-8")
@@ -125,9 +232,29 @@ async def run_job(
         encoding="utf-8",
     )
 
+    cost_log: list[dict] = []
+    try:
+        records = await render_takes(
+            provider,
+            norm.speech_text,
+            voice=voice,
+            style=style,
+            takes=takes,
+            concurrency=concurrency,
+            cache=cache,
+            run_nonce=run_nonce,
+            provider_name=provider_name,
+            model=model,
+            cost_log=cost_log,
+        )
+    except Exception:
+        # Attempt fail vẫn phải nằm trong cost log (spec §Cost meter).
+        _write_cost_log(job_dir, cost_log)
+        raise
+
+    _write_cost_log(job_dir, cost_log)
+
     takes_meta = []
-    cost_log = []
-    total_cost = 0.0
     for record in records:
         wav = pcm_to_wav_bytes(
             record.result.audio,
@@ -136,9 +263,22 @@ async def run_job(
             record.result.sampwidth,
         )
         (job_dir / f"take{record.index + 1}.wav").write_bytes(wav)
-        # Cache hit không tính tiền lại (ADR-0001).
-        billed = 0.0 if record.cached else record.result.cost.usd
-        total_cost += billed
+        # Cache hit không tính tiền lại (ADR-0001). Retry không làm tăng cost của Take;
+        # cost thực của mọi attempt nằm ở attempt_cost_usd + cost_log.
+        if record.cached:
+            billed = 0.0
+            attempt_cost = 0.0
+        else:
+            billed = record.result.cost.usd
+            attempt_cost = (
+                sum(
+                    attempt.cost.usd
+                    for attempt in record.result.attempts
+                    if attempt.cost is not None
+                )
+                if record.result.attempts
+                else billed
+            )
         takes_meta.append(
             {
                 "index": record.index,
@@ -146,31 +286,16 @@ async def run_job(
                 "cached": record.cached,
                 "duration_s": record.result.duration_s,
                 "cost_usd": billed,
+                "attempt_cost_usd": attempt_cost,
                 "original_cost_usd": record.result.cost.usd,
                 "cost_source": record.result.cost.source,
                 "request_id": record.result.request_id,
-            }
-        )
-        cost_log.append(
-            {
-                "stage": "tts",
-                "provider": provider_name,
-                "model": model,
-                "voice": voice,
-                "take_index": record.index,
-                "take_id": record.take_id,
-                "cached": record.cached,
-                "cost_usd": billed,
-                "original_cost_usd": record.result.cost.usd,
-                "cost_source": record.result.cost.source,
-                "request_id": record.result.request_id,
+                "attempts": [asdict(attempt) for attempt in record.result.attempts],
             }
         )
 
-    (job_dir / "cost_log.jsonl").write_text(
-        "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in cost_log),
-        encoding="utf-8",
-    )
+    total_cost = sum(take["cost_usd"] for take in takes_meta)
+    attempt_cost = sum(take["attempt_cost_usd"] for take in takes_meta)
 
     manifest = {
         "title": title,
@@ -184,6 +309,7 @@ async def run_job(
         "speech_text": norm.speech_text,
         "takes": takes_meta,
         "cost_usd": total_cost,
+        "attempt_cost_usd": attempt_cost,
         "run_nonce": run_nonce,
         "warnings": norm.warnings,
     }

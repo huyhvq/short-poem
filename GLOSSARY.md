@@ -80,6 +80,10 @@ _Avoid_: Render, session, task
 Một lần sinh audio cho toàn bộ **Bài thơ** qua một **Provider**; được chấm điểm và chọn độc lập.
 _Avoid_: Bản, version
 
+**Attempt**:
+Một lần gọi **Provider** trong một stage, có thể thành công hoặc fail; được ghi vào cost log của **Job**.
+_Avoid_: Request, call
+
 **Provider**:
 Dịch vụ thực hiện một stage (TTS, ASR hoặc text), ví dụ Gemini direct; mỗi provider có capability, pricing và voice catalog riêng.
 _Avoid_: Vendor, API

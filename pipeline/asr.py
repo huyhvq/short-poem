@@ -19,6 +19,7 @@ from .audio import pcm_to_wav_bytes, wav_duration_s
 from .provider import ASRProvider, register_asr
 from .retry import ProviderHTTPError, post_with_retry
 from .types import ASRCapabilities, Cost, TranscriptResult
+from .usage import has_usage_tokens, usage_tokens
 
 
 def _offset_seconds(value: object) -> float | None:
@@ -60,30 +61,37 @@ def extract_words(data: dict) -> list[dict]:
 
 
 def estimate_asr_cost(usage: dict | None, duration_s: float, pricing: dict) -> Cost:
-    if usage:
-        in_tok = usage.get("total_input_tokens") or usage.get("input_tokens") or 0
-        out_tok = usage.get("total_output_tokens") or usage.get("output_tokens") or 0
-        if in_tok or out_tok:
-            usd = (
-                in_tok / 1e6 * pricing.get("input_usd_per_1m", 0.0)
-                + out_tok / 1e6 * pricing.get("output_usd_per_1m", 0.0)
-            )
-            return Cost(
-                usd=usd,
-                source="estimated-from-usage",
-                input_tokens=int(in_tok),
-                output_tokens=int(out_tok),
-            )
+    in_tok, out_tok = usage_tokens(usage)
+    fallback_audio = False
+    if in_tok == 0 and duration_s > 0:
+        in_tok = int(duration_s * pricing.get("audio_tokens_per_second", 25))
+        fallback_audio = True
+    if in_tok or out_tok:
+        usd = (
+            in_tok / 1e6 * pricing.get("input_usd_per_1m", 0.0)
+            + out_tok / 1e6 * pricing.get("output_usd_per_1m", 0.0)
+        )
+        return Cost(
+            usd=usd,
+            source="estimated-from-usage",
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            detail={"note": "audio 25 token/giây"} if fallback_audio else {},
+        )
 
-    in_tok = int(duration_s * pricing.get("audio_tokens_per_second", 25))
-    usd = in_tok / 1e6 * pricing.get("input_usd_per_1m", 0.0)
     return Cost(
-        usd=usd,
+        usd=0.0,
         source="estimated-from-usage",
-        input_tokens=in_tok,
+        input_tokens=0,
         output_tokens=0,
-        detail={"note": "audio 25 token/giây"},
+        detail={"note": "không có usage và duration"},
     )
+
+
+def _attach_attempt_costs(attempts, pricing: dict) -> None:
+    for attempt in attempts:
+        if attempt.cost is None and has_usage_tokens(attempt.usage):
+            attempt.cost = estimate_asr_cost(attempt.usage, 0.0, pricing)
 
 
 class GeminiASRProvider(ASRProvider):
@@ -148,18 +156,30 @@ class GeminiASRProvider(ASRProvider):
         url = f"{self.base_url}/v1beta/interactions"
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-            resp = await post_with_retry(client, url, payload, headers, sleep_fn=self.sleep_fn)
+            try:
+                resp, attempts = await post_with_retry(
+                    client, url, payload, headers, sleep_fn=self.sleep_fn
+                )
+            except ProviderHTTPError as exc:
+                _attach_attempt_costs(exc.attempts, self.pricing)
+                raise
 
         data = resp.json()
         duration = wav_duration_s(audio, sample_rate, channels, sampwidth)
         usage = data.get("usageMetadata") or data.get("usage")
         cost = estimate_asr_cost(usage, duration, self.pricing)
+        request_id = data.get("responseId") or data.get("id") or ""
+        if attempts:
+            _attach_attempt_costs(attempts[:-1], self.pricing)
+            attempts[-1].cost = cost
+            attempts[-1].request_id = request_id or attempts[-1].request_id
         return TranscriptResult(
             text=extract_text(data),
             words=extract_words(data),
             cost=cost,
-            request_id=data.get("id", ""),
+            request_id=request_id,
             raw=data,
+            attempts=attempts,
         )
 
 

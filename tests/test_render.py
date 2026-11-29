@@ -1,13 +1,26 @@
+import base64
 import json
 
+import httpx
 import pytest
 
+from pipeline.audio import pcm_to_wav_bytes
 from pipeline.cache import TTSCache
 from pipeline.fakes import FakeTTSProvider
 from pipeline.render import main, provider_error_message, run_job
-from pipeline.tts import ProviderHTTPError
+from pipeline.tts import GeminiTTSProvider, ProviderHTTPError
 
 LUC_BAT = "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là ghét nhau"
+PRICING = {"input_usd_per_1m": 0.5, "output_usd_per_1m": 9.0, "audio_tokens_per_second": 25}
+
+
+def _wav_b64(seconds: float = 0.5) -> str:
+    pcm = bytes(int(seconds * 24000) * 2)
+    return base64.b64encode(pcm_to_wav_bytes(pcm, 24000, 1, 2)).decode()
+
+
+async def _noop_sleep(_: float) -> None:
+    return None
 
 
 async def test_run_job_with_fake_provider(tmp_path):
@@ -62,6 +75,178 @@ async def test_cache_hit_on_rerun(tmp_path):
     assert len(fake.calls) == 2  # lần 2 đọc cache, không gọi provider
     assert all(t["cached"] for t in second["takes"])
     assert second["cost_usd"] == 0.0  # cache hit không tính tiền lại
+
+
+async def test_cost_log_records_provider_attempts(tmp_path):
+    fake = FakeTTSProvider(duration_s=1.0, cost_usd=0.002)
+    job_dir = tmp_path / "job"
+
+    await run_job(
+        LUC_BAT,
+        provider=fake,
+        voice="v",
+        style="s",
+        takes=1,
+        job_dir=job_dir,
+        cache=TTSCache(tmp_path / "cache"),
+        run_nonce="n",
+        provider_name="fake",
+        model="m",
+    )
+
+    entries = [
+        json.loads(line)
+        for line in (job_dir / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 1
+    assert entries[0]["stage"] == "tts"
+    assert entries[0]["attempt"] == 0
+    assert entries[0]["status"] == 200
+    assert entries[0]["request_id"] == "fake-1"
+    assert entries[0]["cost_usd"] == pytest.approx(0.002)
+    assert entries[0]["error"] == ""
+
+
+async def test_cost_log_records_failed_attempts(tmp_path):
+    fake = FakeTTSProvider(fail_on={1: ProviderHTTPError(429, "quota")})
+    job_dir = tmp_path / "job"
+
+    with pytest.raises(ProviderHTTPError):
+        await run_job(
+            LUC_BAT,
+            provider=fake,
+            voice="v",
+            style="s",
+            takes=1,
+            job_dir=job_dir,
+            cache=TTSCache(tmp_path / "cache"),
+            run_nonce="n",
+            provider_name="fake",
+            model="m",
+        )
+
+    entries = [
+        json.loads(line)
+        for line in (job_dir / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 1
+    assert entries[0]["status"] == 429
+    assert entries[0]["error"] == "quota"
+    assert entries[0]["cost_usd"] == 0.0
+
+
+async def test_cost_log_keeps_other_attempts_when_one_fails(tmp_path):
+    fake = FakeTTSProvider(fail_on={2: ProviderHTTPError(500, "boom")})
+    job_dir = tmp_path / "job"
+
+    with pytest.raises(ProviderHTTPError):
+        await run_job(
+            LUC_BAT,
+            provider=fake,
+            voice="v",
+            style="s",
+            takes=2,
+            job_dir=job_dir,
+            cache=TTSCache(tmp_path / "cache"),
+            run_nonce="n",
+            provider_name="fake",
+            model="m",
+            concurrency=2,
+        )
+
+    entries = [
+        json.loads(line)
+        for line in (job_dir / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert sorted(entry["status"] for entry in entries) == [200, 500]
+
+
+async def test_retry_attempts_do_not_inflate_take_cost(tmp_path):
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {"code": 429},
+                    "details": [{"retryDelay": "1s"}],
+                    "usage": {"total_output_tokens": 50},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "steps": [{"content": [{"type": "audio", "data": _wav_b64(0.5)}]}],
+                "usage": {"total_input_tokens": 10, "total_output_tokens": 200},
+                "responseId": "ok",
+            },
+        )
+
+    provider = GeminiTTSProvider(
+        "test-key",
+        pricing=PRICING,
+        transport=httpx.MockTransport(handler),
+        sleep_fn=_noop_sleep,
+    )
+    job_dir = tmp_path / "job"
+
+    manifest, _ = await run_job(
+        LUC_BAT,
+        provider=provider,
+        voice="v",
+        style="s",
+        takes=1,
+        job_dir=job_dir,
+        cache=None,
+        run_nonce="n",
+        provider_name="gemini",
+        model="m",
+    )
+
+    take = manifest["takes"][0]
+    success_cost = 10 / 1e6 * 0.5 + 200 / 1e6 * 9.0
+    assert take["cost_usd"] == pytest.approx(success_cost)
+    assert take["attempt_cost_usd"] > take["cost_usd"]
+    assert manifest["cost_usd"] == pytest.approx(success_cost)
+    assert manifest["attempt_cost_usd"] > manifest["cost_usd"]
+    assert [attempt["status"] for attempt in take["attempts"]] == [429, 200]
+
+    entries = [
+        json.loads(line)
+        for line in (job_dir / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [entry["status"] for entry in entries] == [429, 200]
+
+
+async def test_cost_log_appends_when_same_job_dir_reused(tmp_path):
+    fake = FakeTTSProvider(duration_s=1.0, cost_usd=0.001)
+    cache = TTSCache(tmp_path / "cache")
+    job_dir = tmp_path / "job"
+    kwargs = dict(
+        provider=fake,
+        voice="v",
+        style="s",
+        takes=1,
+        job_dir=job_dir,
+        cache=cache,
+        run_nonce="n",
+        provider_name="fake",
+        model="m",
+    )
+
+    await run_job(LUC_BAT, **kwargs)
+    await run_job(LUC_BAT, **kwargs)
+
+    entries = [
+        json.loads(line)
+        for line in (job_dir / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 2
+    assert entries[0]["status"] == 200
+    assert entries[1]["cached"] is True
+    assert entries[1]["status"] == 0
 
 
 def test_provider_error_message_402():
