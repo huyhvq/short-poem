@@ -14,3 +14,11 @@
 - [ ] Take `Unscored` không tham gia Auto-pick nhưng vẫn hiện trong manifest.
 - [ ] Pause repair dùng word timestamps khi <80% boundary đạt 0,22 giây; không gọi lại TTS.
 - [ ] Ngưỡng đọc từ preset; test đủ take nuốt chữ, quá nhanh, thiếu pause và take sạch.
+
+## Comments
+
+**2026-11-29 — audit:** Một phần. Đã có breakdown/hard-fail/auto-pick/unscored và thresholds trong preset. Còn thiếu:
+- Pause repair chỉ ghi note, chưa sửa audio bằng word timestamps.
+- Khi tất cả Take hard-fail, `auto_pick` trả `None`; chưa có best-effort take kèm lý do.
+- Pause structure chỉ tính `nghi_dong`/`nghi_kho`, bỏ qua `ngat` trong Pause plan.
+- Click threshold trong integrity còn hardcode, chưa đọc từ preset.

@@ -11,3 +11,9 @@
 - [ ] Retry tối đa 2 lần cho 429 ngắn / 5xx / timeout; quota ngày và 400/402/403/404 fail-fast, không retry.
 - [ ] Mỗi attempt trả record gồm status, usage/cost, request id và lỗi (nếu có), dùng được cho cost log của Job.
 - [ ] Test dùng HTTP mock; không gọi mạng, không cần key thật.
+
+## Comments
+
+**2026-11-29 — audit:** Chưa đạt. Shared transport đã có (`pipeline/retry.py`) và TTS/ASR dùng chung, nhưng:
+- TTS cost vẫn rơi vào fallback 25 token/giây: `_usage_tokens` không đọc `total_input_tokens`/`total_output_tokens`; test hiện chỉ cover shape cũ.
+- Chưa có attempt ledger: `post_with_retry` không trả record; cost log chỉ ghi take thành công, attempt fail không được ghi.
