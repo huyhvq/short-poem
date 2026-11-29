@@ -10,9 +10,9 @@ from pathlib import Path
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from .constants import DEFAULT_STYLE
 
-DEFAULT_STYLE = "slow, deep, solemn recitation, deliberate pacing, long pauses between lines"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -42,6 +42,8 @@ class Config:
     tts_voice: str = ""
     tts_style: str = DEFAULT_STYLE
     tts_concurrency: int = 2
+    asr_provider: str = "gemini"
+    asr_model: str = "gemini-3.5-transcribe"
     takes_default: int = 3
     takes_max: int = 5
     music_path: str = "music/default.m4a"
@@ -66,6 +68,8 @@ class Config:
             tts_voice=merged.get("TTS_VOICE", ""),
             tts_style=merged.get("TTS_STYLE", DEFAULT_STYLE),
             tts_concurrency=int(merged.get("TTS_CONCURRENCY", "2")),
+            asr_provider=merged.get("ASR_PROVIDER", "gemini"),
+            asr_model=merged.get("ASR_MODEL", "gemini-3.5-transcribe"),
             takes_default=int(merged.get("TAKES_DEFAULT", "3")),
             takes_max=int(merged.get("TAKES_MAX", "5")),
             music_path=merged.get("MUSIC_PATH", "music/default.m4a"),

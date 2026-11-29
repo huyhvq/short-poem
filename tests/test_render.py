@@ -61,6 +61,7 @@ async def test_cache_hit_on_rerun(tmp_path):
 
     assert len(fake.calls) == 2  # lần 2 đọc cache, không gọi provider
     assert all(t["cached"] for t in second["takes"])
+    assert second["cost_usd"] == 0.0  # cache hit không tính tiền lại
 
 
 def test_provider_error_message_402():

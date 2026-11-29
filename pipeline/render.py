@@ -126,6 +126,7 @@ async def run_job(
     )
 
     takes_meta = []
+    cost_log = []
     total_cost = 0.0
     for record in records:
         wav = pcm_to_wav_bytes(
@@ -135,18 +136,41 @@ async def run_job(
             record.result.sampwidth,
         )
         (job_dir / f"take{record.index + 1}.wav").write_bytes(wav)
-        total_cost += record.result.cost.usd
+        # Cache hit không tính tiền lại (ADR-0001).
+        billed = 0.0 if record.cached else record.result.cost.usd
+        total_cost += billed
         takes_meta.append(
             {
                 "index": record.index,
                 "take_id": record.take_id,
                 "cached": record.cached,
                 "duration_s": record.result.duration_s,
-                "cost_usd": record.result.cost.usd,
+                "cost_usd": billed,
+                "original_cost_usd": record.result.cost.usd,
                 "cost_source": record.result.cost.source,
                 "request_id": record.result.request_id,
             }
         )
+        cost_log.append(
+            {
+                "stage": "tts",
+                "provider": provider_name,
+                "model": model,
+                "voice": voice,
+                "take_index": record.index,
+                "take_id": record.take_id,
+                "cached": record.cached,
+                "cost_usd": billed,
+                "original_cost_usd": record.result.cost.usd,
+                "cost_source": record.result.cost.source,
+                "request_id": record.result.request_id,
+            }
+        )
+
+    (job_dir / "cost_log.jsonl").write_text(
+        "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in cost_log),
+        encoding="utf-8",
+    )
 
     manifest = {
         "title": title,
@@ -196,8 +220,21 @@ def main(argv: list[str] | None = None) -> int:
         voice = "fake-voice"
     style = args.style or config.tts_style
 
-    provider = build_provider(config, fake=args.fake)
+    try:
+        provider = build_provider(config, fake=args.fake)
+    except ValueError as exc:
+        sys.exit(f"Không tạo được provider: {exc}. Set GEMINI_API_KEY trong .env hoặc biến môi trường.")
     provider_name = "fake" if args.fake else config.tts_provider
+
+    # Estimated cost trước render (spec §Cost meter).
+    pricing = config.tts_pricing()
+    preview = normalize(poem, title=args.title, author=args.author, capabilities=provider.capabilities)
+    est_tokens = preview.estimated_duration_s * pricing.get("audio_tokens_per_second", 25)
+    est_cost = est_tokens / 1e6 * pricing.get("output_usd_per_1m", 0.0) * takes
+    print(
+        f"estimated_cost_usd≈{est_cost:.6f} (takes={takes}, ~{preview.estimated_duration_s:.1f}s/take)"
+    )
+
     job_dir = Path(args.out) / f"job-{secrets.token_hex(4)}"
     cache = TTSCache(Path(args.cache))
 

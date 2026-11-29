@@ -73,6 +73,24 @@ async def test_score_job_writes_scores_and_selected(tmp_path):
     assert len(manifest["scores"]) == 1
 
 
+async def test_score_job_reuses_transcript(tmp_path):
+    job = _make_job(tmp_path)
+    asr = FakeASRProvider(transcript=TRANSCRIPT)
+    kwargs = dict(
+        asr_provider=asr,
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+    await score_job(job, **kwargs)
+    assert len(asr.calls) == 1
+
+    payload, _ = await score_job(job, **kwargs)
+    assert len(asr.calls) == 1  # đọc transcript đã lưu, không gọi ASR lại
+    assert payload["asr_cost_usd"] == 0.0
+    assert (job / "asr" / "take1.json").exists()
+
+
 async def test_score_job_unscored_when_asr_fails(tmp_path):
     job = _make_job(tmp_path)
     asr = FakeASRProvider(fail_on={1: RuntimeError("asr down")})

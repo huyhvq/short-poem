@@ -41,6 +41,15 @@ Trong `jobs/job-<id>/`:
 
 Cache PCM nằm ở `cache/` — rerun cùng `run_nonce` không gọi lại provider.
 
+### Chấm điểm M2 (ASR + Score)
+
+```sh
+dc pipeline.score_job jobs/job-<id>              # ASR thật + ffmpeg LUFS
+dc pipeline.score_job jobs/job-<id> --fake-asr   # thử không gọi mạng
+```
+
+Ghi `scores.json` và cập nhật `manifest.json` (`scores`, `selected_take`, `asr_cost_usd`). Ngưỡng/trọng số ở `presets/score.yaml`. Fixture calibration: `fixtures/luc_bat.txt`, `fixtures/that_ngon.txt`, `fixtures/tu_do.txt`.
+
 ### wslc (tuỳ chọn trên WSL)
 
 `wslc` (WSL Containers) dùng cú pháp Docker nhưng **chưa hỗ trợ Compose**; nếu dùng thì chạy trực tiếp:

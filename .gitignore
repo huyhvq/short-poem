@@ -1,6 +1,9 @@
 # Secrets — never commit
 .env
 
+# Windows NTFS alternate-data-stream junk
+*:Zone.Identifier
+
 # Python
 __pycache__/
 *.py[cod]

@@ -175,6 +175,65 @@ def test_unscored_when_transcript_none():
     assert score.total == 0.0
 
 
+def test_tags_not_in_cer_normalization():
+    assert "short pause" not in normalize_for_cer("a <short pause> b")
+
+
+def test_pause_structure_positional_matches_at_boundary():
+    plan = [PauseEvent("nghi_dong", 0, 2, 0.35)]
+    words = [
+        {"text": "a", "start": 0.0, "end": 0.3},
+        {"text": "b", "start": 0.3, "end": 0.6},
+        {"text": "c", "start": 1.5, "end": 1.8},
+        {"text": "d", "start": 1.8, "end": 2.1},
+    ]
+    result = pause_structure(
+        plan,
+        [{"start": 0.6, "end": 1.5, "duration": 0.9}],
+        min_pause_s=0.22,
+        words=words,
+        syllable_counts=[2, 2],
+    )
+    assert result["mode"] == "positional"
+    assert result["actual"] == 1
+
+
+def test_pause_structure_positional_detects_misplaced():
+    plan = [PauseEvent("nghi_dong", 0, 2, 0.35)]
+    words = [
+        {"text": "a", "start": 0.0, "end": 0.3},
+        {"text": "b", "start": 0.3, "end": 0.6},
+        {"text": "c", "start": 0.7, "end": 1.0},
+        {"text": "d", "start": 1.0, "end": 1.3},
+    ]
+    result = pause_structure(
+        plan,
+        [{"start": 1.3, "end": 1.9, "duration": 0.6}],
+        min_pause_s=0.22,
+        words=words,
+        syllable_counts=[2, 2],
+    )
+    assert result["mode"] == "positional"
+    assert result["actual"] == 0
+    assert result["missing"] == 1
+
+
+def test_tempo_note_when_too_fast():
+    pcm = _tone(seconds=0.5)
+    ctx = _ctx(boundaries=0, syllables=[20])
+    score = score_take(
+        take_index=0,
+        audio=_audio(pcm),
+        transcript=TranscriptResult(text=ctx.speech_text),
+        context=ctx,
+        voice_entry=VOICE,
+        thresholds=load_thresholds(),
+        lufs=-16.0,
+    )
+    assert score.breakdown["tempo"] < 1.0
+    assert any("tempo" in note for note in score.notes)
+
+
 def test_auto_pick_skips_hard_fail():
     hard = TakeScore(take_index=0, total=0.9, breakdown={}, hard_fail=True)
     ok = TakeScore(take_index=1, total=0.5, breakdown={}, hard_fail=False)

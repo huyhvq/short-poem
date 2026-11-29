@@ -16,7 +16,11 @@ _LUFS_RE = re.compile(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS")
 
 def measure_lufs(pcm: bytes, sample_rate: int, channels: int = 1, sampwidth: int = 2) -> float | None:
     if not shutil.which("ffmpeg"):
-        return None
+        # spec §Runtime: ffmpeg/ffprobe là dependency hệ thống -> fail-fast, không degrade im lặng.
+        raise RuntimeError(
+            "thiếu ffmpeg/ffprobe (dependency hệ thống). Cài ffmpeg rồi chạy lại "
+            "(trong Docker image đã có sẵn)."
+        )
     wav = pcm_to_wav_bytes(pcm, sample_rate, channels, sampwidth)
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     try:

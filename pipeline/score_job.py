@@ -1,12 +1,15 @@
 """Chấm Score cho một Job đã render: ASR từng Take -> score -> auto-pick.
 
-CLI: `python -m pipeline.score_job jobs/job-xxx [--fake-asr]`
+- ASR transcript lưu ở `asr/takeN.json`; rerun đọc lại, không gọi ASR lại (trừ --force-asr).
+- Chi phí ASR ghi vào `cost_log.jsonl` và `manifest.json`.
+- CLI: `python -m pipeline.score_job jobs/job-xxx [--fake-asr] [--force-asr]`
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -16,7 +19,7 @@ from .config import REPO_ROOT, Config
 from .loudness import measure_lufs
 from .provider import make_asr
 from .score import ScoreContext, auto_pick, load_thresholds, score_take
-from .types import AudioResult, Cost, PauseEvent
+from .types import AudioResult, Cost, PauseEvent, TranscriptResult
 
 
 async def score_job(
@@ -26,6 +29,7 @@ async def score_job(
     voice_entry: dict,
     thresholds: dict,
     compute_lufs: bool = True,
+    force_asr: bool = False,
 ):
     job_dir = Path(job_dir)
     manifest = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -36,9 +40,12 @@ async def score_job(
         pause_plan=[PauseEvent(**item) for item in plan_raw],
         syllable_counts=manifest.get("syllable_counts") or [],
     )
+    asr_dir = job_dir / "asr"
+    asr_dir.mkdir(parents=True, exist_ok=True)
 
     scores = []
-    asr_cost = 0.0
+    asr_cost_by_take: dict[int, float] = {}
+    cost_log: list[dict] = []
     for take in manifest.get("takes", []):
         index = take["index"]
         wav_path = job_dir / f"take{index + 1}.wav"
@@ -46,15 +53,53 @@ async def score_job(
             continue
         pcm, sample_rate, channels, sampwidth = wav_bytes_to_pcm(wav_path.read_bytes())
         duration = wav_duration_s(pcm, sample_rate, channels, sampwidth)
+
+        asr_path = asr_dir / f"take{index + 1}.json"
         transcript = None
-        try:
-            transcript = await asr_provider.transcribe(
-                pcm, sample_rate, channels=channels, sampwidth=sampwidth
+        run_asr_cost = 0.0
+        reused = False
+        if asr_path.exists() and not force_asr:
+            stored = json.loads(asr_path.read_text(encoding="utf-8"))
+            transcript = TranscriptResult(
+                text=stored.get("text", ""),
+                words=stored.get("words", []),
+                cost=Cost(**stored["cost"]) if stored.get("cost") else None,
+                request_id=stored.get("request_id", ""),
             )
-            if transcript.cost is not None:
-                asr_cost += transcript.cost.usd
-        except Exception:  # noqa: BLE001 - ASR lỗi -> Unscored, không fail Job
-            transcript = None
+            reused = True
+        else:
+            try:
+                transcript = await asr_provider.transcribe(
+                    pcm, sample_rate, channels=channels, sampwidth=sampwidth
+                )
+            except Exception:  # noqa: BLE001 - ASR lỗi -> Unscored, không fail Job
+                transcript = None
+            if transcript is not None:
+                asr_path.write_text(
+                    json.dumps(
+                        {
+                            "text": transcript.text,
+                            "words": transcript.words,
+                            "cost": asdict(transcript.cost) if transcript.cost else None,
+                            "request_id": transcript.request_id,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                run_asr_cost = transcript.cost.usd if transcript.cost else 0.0
+
+        asr_cost_by_take[index] = run_asr_cost
+        cost_log.append(
+            {
+                "stage": "asr",
+                "take_index": index,
+                "reused": reused,
+                "cost_usd": run_asr_cost,
+                "request_id": transcript.request_id if transcript is not None else "",
+            }
+        )
 
         audio = AudioResult(
             audio=pcm,
@@ -82,14 +127,20 @@ async def score_job(
     payload = {
         "scores": [asdict(score) for score in scores],
         "selected_take": selected,
-        "asr_cost_usd": asr_cost,
+        "asr_cost_usd": sum(asr_cost_by_take.values()),
+        "asr_cost_by_take": asr_cost_by_take,
     }
     (job_dir / "scores.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    with (job_dir / "cost_log.jsonl").open("a", encoding="utf-8") as log:
+        for entry in cost_log:
+            log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     manifest["scores"] = payload["scores"]
     manifest["selected_take"] = selected
-    manifest["asr_cost_usd"] = asr_cost
+    manifest["asr_cost_usd"] = payload["asr_cost_usd"]
+    manifest["asr_cost_by_take"] = asr_cost_by_take
     (job_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -99,16 +150,19 @@ async def score_job(
 def build_asr_provider(config: Config, *, fake: bool = False):
     if fake:
         return make_asr("fake")
-    model = config.gemini("asr").get("model", "gemini-3.5-transcribe")
-    if not model.startswith("models/"):
-        model = f"models/{model}"
-    return make_asr(
-        "gemini",
-        api_key=config.gemini_api_key,
-        model=model,
-        base_url=config.gemini_base_url(),
-        pricing=config.gemini_pricing("asr"),
-    )
+    name = config.asr_provider
+    if name == "gemini":
+        model = config.asr_model
+        if not model.startswith("models/"):
+            model = f"models/{model}"
+        return make_asr(
+            "gemini",
+            api_key=config.gemini_api_key,
+            model=model,
+            base_url=config.gemini_base_url(),
+            pricing=config.gemini_pricing("asr"),
+        )
+    raise KeyError(f"ASR provider chưa hỗ trợ: {name!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,19 +171,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("job_dir")
     parser.add_argument("--fake-asr", action="store_true", help="dùng FakeASRProvider (không gọi mạng)")
+    parser.add_argument("--force-asr", action="store_true", help="bỏ qua transcript đã lưu, gọi ASR lại")
     args = parser.parse_args(argv)
 
     config = Config.load()
-    asr_provider = build_asr_provider(config, fake=args.fake_asr)
+    try:
+        asr_provider = build_asr_provider(config, fake=args.fake_asr)
+    except ValueError as exc:
+        sys.exit(f"Không tạo được ASR provider: {exc}. Set GEMINI_API_KEY trong .env hoặc biến môi trường.")
+
     thresholds = load_thresholds(REPO_ROOT / "presets" / "score.yaml")
-    payload, scores = asyncio.run(
-        score_job(
-            args.job_dir,
-            asr_provider=asr_provider,
-            voice_entry=config.voice_entry(),
-            thresholds=thresholds,
+    try:
+        payload, scores = asyncio.run(
+            score_job(
+                args.job_dir,
+                asr_provider=asr_provider,
+                voice_entry=config.voice_entry(),
+                thresholds=thresholds,
+                force_asr=args.force_asr,
+            )
         )
-    )
+    except RuntimeError as exc:
+        sys.exit(str(exc))
+
     for score in scores:
         state = "UNSCORED" if score.unscored else ("HARD-FAIL" if score.hard_fail else "ok")
         print(f"take{score.take_index + 1}: total={score.total:.3f} {state} breakdown={score.breakdown}")

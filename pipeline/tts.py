@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 from .audio import wav_bytes_to_pcm, wav_duration_s
+from .constants import DEFAULT_STYLE
 from .provider import TTSProvider, register_tts
 from .retry import (  # re-export để `pipeline.tts.ProviderHTTPError` vẫn dùng được
     FAIL_FAST_STATUS,
@@ -28,8 +29,6 @@ from .retry import (  # re-export để `pipeline.tts.ProviderHTTPError` vẫn d
     quota_message,
 )
 from .types import AudioResult, Cost, TTSCapabilities
-
-DEFAULT_STYLE = "slow, deep, solemn recitation, deliberate pacing, long pauses between lines"
 
 
 def _usage_tokens(meta: Any) -> tuple[int, int]:

@@ -77,6 +77,15 @@ def test_spell_numbers_integrated():
     assert "SÁU" in result.speech_text  # Tiếng cuối được Nhấn HOA
 
 
+def test_apply_respell_and_normalize():
+    from pipeline.normalize import apply_respell
+
+    assert apply_respell("Gọi ĐT nhé", {"ĐT": "điện thoại"}) == "Gọi điện thoại nhé"
+    result = normalize("Gọi ĐT nhé", respell_map={"ĐT": "điện thoại"})
+    assert "điện thoại" in result.speech_text
+    assert "ĐT" not in result.speech_text
+
+
 def test_missing_angle_tags_fails():
     class NoTags:
         supports_angle_tags = False

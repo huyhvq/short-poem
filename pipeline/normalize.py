@@ -10,6 +10,7 @@ Quy tắc theo spec §Normalize và ADR-0002/0006/0007:
 """
 from __future__ import annotations
 
+import re
 import unicodedata
 
 from .spell import spell_numbers
@@ -25,8 +26,8 @@ CAESURA: dict[str, dict[int, tuple[int, ...]]] = {
 # Độ dài im lặng mục tiêu (giây) — hiệu chuẩn ở M5, không hardcode ở Score.
 DEFAULT_PAUSE_DURATIONS = {"ngat": 0.15, "nghi_dong": 0.35, "nghi_kho": 0.7}
 
-# Tempo ước lượng cho estimated duration (nằm trong khoảng 0.38–0.52 s/Tiếng).
-SYLLABLES_PER_SECOND = 0.45
+# Ước lượng thời lượng: giây/Tiếng (nằm trong khoảng 0.38–0.52 s/Tiếng).
+ESTIMATED_SECONDS_PER_SYLLABLE = 0.45
 
 FINAL_PUNCT = ".!?…"
 
@@ -60,6 +61,15 @@ def _caesura_positions(meter: str, n_syllables: int) -> tuple[int, ...]:
 def _add_final_punctuation(text: str) -> str:
     if text and text[-1] not in FINAL_PUNCT:
         return text + "."
+    return text
+
+
+def apply_respell(text: str, mapping: dict[str, str] | None) -> str:
+    """Đổi cách viết một Từ trong Văn bản đọc (không đổi Văn bản gốc). Map rỗng ở Phase 1."""
+    if not mapping:
+        return text
+    for source in sorted(mapping, key=len, reverse=True):
+        text = re.sub(rf"(?<!\w){re.escape(source)}(?!\w)", mapping[source], text)
     return text
 
 
@@ -119,6 +129,7 @@ def normalize(
     author: str = "",
     capabilities: TTSCapabilities | None = None,
     pause_durations: dict[str, float] | None = None,
+    respell_map: dict[str, str] | None = None,
 ) -> NormalizeResult:
     if capabilities is not None:
         if not getattr(capabilities, "supports_angle_tags", True):
@@ -169,9 +180,9 @@ def normalize(
         out_lines.append(out)
         line_infos.append(LineInfo(original=s, syllables=counts[i], stanza_index=stz))
 
-    speech_text = " ".join(out_lines)
+    speech_text = apply_respell(" ".join(out_lines), respell_map)
     total_syll = sum(counts)
-    est = total_syll * SYLLABLES_PER_SECOND + sum(p.target_seconds for p in pause_plan)
+    est = total_syll * ESTIMATED_SECONDS_PER_SYLLABLE + sum(p.target_seconds for p in pause_plan)
 
     return NormalizeResult(
         speech_text=speech_text,

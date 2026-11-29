@@ -2,13 +2,12 @@
 
 Nguyên tắc:
 - ASR-CER so với **Văn bản đọc** (đã bỏ tag), không so với Văn bản gốc.
-- Pause so với **Pause plan** (biên Dòng/Khổ), không so với số Dòng.
-- Threshold/weight nằm trong `presets/score.yaml`, không hardcode.
+- Pause so với **Pause plan** theo vị trí (dùng word timestamps), fallback đếm.
+- Threshold/weight chỉ ở `presets/score.yaml` (không hardcode).
 - ASR lỗi -> Take **Unscored**, không fail Job.
 """
 from __future__ import annotations
 
-import copy
 import math
 import re
 import unicodedata
@@ -23,28 +22,7 @@ from .types import AudioResult, PauseEvent, TakeScore, TranscriptResult
 TAG_RE = re.compile(r"<[^>]+>")
 PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
 
-SCORE_DEFAULTS: dict = {
-    "weights": {
-        "cer": 0.40,
-        "pauses": 0.15,
-        "tempo": 0.15,
-        "pitch": 0.10,
-        "clean": 0.10,
-        "integrity": 0.10,
-    },
-    "tempo": {"min_s_per_syllable": 0.38, "max_s_per_syllable": 0.52},
-    "pitch": {"f0_std_limit_hz": 45.0},
-    "pause": {"min_pause_s": 0.22, "missing_hard_fail": 2},
-    "hard_fail": {"cer": 0.08, "clip_ratio": 0.005},
-    "clean": {
-        "lufs_min": -20.0,
-        "lufs_max": -14.0,
-        "peak_max_dbfs": -1.0,
-        "noise_floor_dbfs": -50.0,
-    },
-    "integrity": {"tail_ms": 120, "tail_dbfs": -35.0},
-    "silence": {"threshold_db": -40.0, "frame_ms": 10.0},
-}
+DEFAULT_SCORE_PATH = Path(__file__).resolve().parent.parent / "presets" / "score.yaml"
 
 
 @dataclass
@@ -54,25 +32,14 @@ class ScoreContext:
     syllable_counts: list[int]
 
 
-def _merge(base: dict, override: dict) -> dict:
-    out = dict(base)
-    for key, value in (override or {}).items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _merge(out[key], value)
-        else:
-            out[key] = value
-    return out
-
-
 def load_thresholds(path: Path | str | None = None) -> dict:
-    base = copy.deepcopy(SCORE_DEFAULTS)
-    if path is not None:
-        p = Path(path)
-        if p.exists():
-            import yaml
+    """Đọc threshold từ preset (một nguồn sự thật). Thiếu file -> fail-fast."""
+    p = Path(path) if path is not None else DEFAULT_SCORE_PATH
+    if not p.exists():
+        raise FileNotFoundError(f"thiếu preset score: {p}")
+    import yaml
 
-            base = _merge(base, yaml.safe_load(p.read_text(encoding="utf-8")) or {})
-    return base
+    return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
 # ---------------------------------------------------------------- CER
@@ -187,14 +154,68 @@ def detect_silences(
     return silences
 
 
-def pause_structure(plan: list[PauseEvent], silences: list[dict], *, min_pause_s: float = 0.22) -> dict:
+def _expected_pause_words(plan: list[PauseEvent], syllable_counts: list[int]) -> list[tuple[PauseEvent, int]]:
+    cumulative: list[int] = []
+    total = 0
+    for count in syllable_counts:
+        cumulative.append(total)
+        total += count
+    expected: list[tuple[PauseEvent, int]] = []
+    for event in plan:
+        if event.kind not in ("nghi_dong", "nghi_kho"):
+            continue
+        if event.line_index >= len(cumulative):
+            continue
+        expected.append((event, cumulative[event.line_index] + event.syllable_position - 1))
+    return expected
+
+
+def _positional_pause_match(expected: list[tuple[PauseEvent, int]], words: list[dict], min_pause_s: float) -> int:
+    matched = 0
+    for _event, index in expected:
+        if index < 0 or index + 1 >= len(words):
+            continue
+        end = words[index].get("end")
+        nxt = words[index + 1].get("start")
+        if end is not None and nxt is not None and (nxt - end) >= min_pause_s:
+            matched += 1
+    return matched
+
+
+def pause_structure(
+    plan: list[PauseEvent],
+    silences: list[dict],
+    *,
+    min_pause_s: float = 0.22,
+    words: list[dict] | None = None,
+    syllable_counts: list[int] | None = None,
+) -> dict:
     boundary = [p for p in plan if p.kind in ("nghi_dong", "nghi_kho")]
-    detected = [s for s in silences if s["duration"] >= min_pause_s]
     expected = len(boundary)
-    actual = len(detected)
+    if expected == 0:
+        return {"expected": 0, "actual": 0, "missing": 0, "ratio": 1.0, "gate_ok": True, "mode": "none"}
+
+    mode = "count"
+    actual = len([s for s in silences if s["duration"] >= min_pause_s])
+    if words and syllable_counts:
+        total_syllables = sum(syllable_counts)
+        # Guard: word list phải khớp gần với số Tiếng, nếu không fallback đếm.
+        if total_syllables and abs(len(words) - total_syllables) <= max(2, int(0.15 * total_syllables)):
+            actual = _positional_pause_match(
+                _expected_pause_words(boundary, syllable_counts), words, min_pause_s
+            )
+            mode = "positional"
+
     missing = max(0, expected - actual)
-    ratio = 1.0 if expected == 0 else min(actual, expected) / expected
-    return {"expected": expected, "actual": actual, "missing": missing, "ratio": ratio}
+    ratio = min(actual, expected) / expected
+    return {
+        "expected": expected,
+        "actual": actual,
+        "missing": missing,
+        "ratio": ratio,
+        "gate_ok": ratio >= 0.8,
+        "mode": mode,
+    }
 
 
 # ---------------------------------------------------------------- component scores
@@ -320,30 +341,50 @@ def score_take(
         frame_ms=thresholds["silence"]["frame_ms"],
     )
     pauses = pause_structure(
-        context.pause_plan, silences, min_pause_s=thresholds["pause"]["min_pause_s"]
+        context.pause_plan,
+        silences,
+        min_pause_s=thresholds["pause"]["min_pause_s"],
+        words=transcript.words,
+        syllable_counts=context.syllable_counts,
     )
 
     syllables = sum(context.syllable_counts)
     tempo_value = tempo_s_per_syllable(audio.duration_s, syllables)
-    tempo_component = tempo_score(
-        tempo_value,
-        thresholds["tempo"]["min_s_per_syllable"],
-        thresholds["tempo"]["max_s_per_syllable"],
-    )
+    tempo_lo = thresholds["tempo"]["min_s_per_syllable"]
+    tempo_hi = thresholds["tempo"]["max_s_per_syllable"]
+    tempo_component = tempo_score(tempo_value, tempo_lo, tempo_hi)
+    if not (tempo_lo <= tempo_value <= tempo_hi):
+        notes.append(f"tempo {tempo_value:.2f} s/tiếng ngoài {tempo_lo:g}–{tempo_hi:g}")
 
     f0_median, f0_std = estimate_f0_stats(audio.audio, audio.sample_rate)
     band = tuple(voice_entry.get("f0_band") or (0.0, 10000.0))
-    pitch_component = pitch_score(f0_median, f0_std, band, thresholds["pitch"]["f0_std_limit_hz"])
+    std_limit = thresholds["pitch"]["f0_std_limit_hz"]
+    pitch_component = pitch_score(f0_median, f0_std, band, std_limit)
+    if f0_median is None:
+        notes.append("không đo được F0")
+    elif not (band[0] <= f0_median <= band[1]):
+        notes.append(f"F0 {f0_median:.0f} Hz ngoài band {band[0]:g}–{band[1]:g}")
+    if f0_std is not None and f0_std > std_limit:
+        notes.append(f"F0 std {f0_std:.0f} Hz > {std_limit:g} (lên bổng)")
 
+    peak = peak_dbfs(audio.audio)
+    noise = noise_floor_dbfs(audio.audio, audio.sample_rate)
     clip = clip_ratio(audio.audio)
     clean_component = clean_score(
-        peak_db=peak_dbfs(audio.audio),
+        peak_db=peak,
         clip=clip,
-        noise_db=noise_floor_dbfs(audio.audio, audio.sample_rate),
+        noise_db=noise,
         lufs=lufs,
         thresholds=thresholds["clean"],
         clip_limit=thresholds["hard_fail"]["clip_ratio"],
     )
+    if peak is not None and peak > thresholds["clean"]["peak_max_dbfs"]:
+        notes.append(f"peak {peak:.1f} dBFS > {thresholds['clean']['peak_max_dbfs']:g}")
+    if noise is not None and noise > thresholds["clean"]["noise_floor_dbfs"]:
+        notes.append(f"noise floor {noise:.0f} dBFS > {thresholds['clean']['noise_floor_dbfs']:g}")
+    if lufs is not None and not (thresholds["clean"]["lufs_min"] <= lufs <= thresholds["clean"]["lufs_max"]):
+        notes.append(f"LUFS {lufs:.1f} ngoài {thresholds['clean']['lufs_min']:g}…{thresholds['clean']['lufs_max']:g}")
+
     integrity_component, integrity_notes = integrity_score(
         audio.audio,
         audio.sample_rate,
@@ -374,6 +415,8 @@ def score_take(
         notes.append(f"thiếu {pauses['missing']} pause so với Pause plan")
     elif pauses["missing"] > 0:
         notes.append(f"thiếu {pauses['missing']} pause")
+    if not pauses["gate_ok"]:
+        notes.append(f"pause gate {pauses['ratio']:.0%} < 80% — cần pause repair (M3)")
 
     metrics = {
         "cer": cer_value,
@@ -381,12 +424,14 @@ def score_take(
         "f0_median_hz": f0_median,
         "f0_std_hz": f0_std,
         "clip_ratio": clip,
-        "peak_dbfs": peak_dbfs(audio.audio),
-        "noise_floor_dbfs": noise_floor_dbfs(audio.audio, audio.sample_rate),
+        "peak_dbfs": peak,
+        "noise_floor_dbfs": noise,
         "lufs": lufs,
         "pause_expected": pauses["expected"],
         "pause_actual": pauses["actual"],
         "pause_missing": pauses["missing"],
+        "pause_mode": pauses["mode"],
+        "pause_gate_ok": pauses["gate_ok"],
         "duration_s": audio.duration_s,
         "syllables": syllables,
     }
