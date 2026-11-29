@@ -1,0 +1,37 @@
+# Bảng giá + model cho Gemini direct (verified 2026-11-29, docs/research/gemini-direct-api.md)
+# Giá TTS promo hết 31/12/2026; từ 1/1/2027 gần gấp đôi.
+gemini:
+  base_url: "https://generativelanguage.googleapis.com"
+  api_key_env: "GEMINI_API_KEY"
+  tts:
+    model: "gemini-3.8-flash-tts"
+    endpoint: "/v1beta/interactions"
+    pricing:
+      input_usd_per_1m: 0.50
+      output_usd_per_1m: 9.00
+      audio_tokens_per_second: 25
+      promo_until: "2026-12-31"
+    sample_rates: [24000, 16000, 8000]
+    output_formats: ["wav", "l16", "mulaw", "alaw"]
+    max_prompt_tokens: 8192
+  tts_lite:
+    model: "gemini-3.8-flash-lite-tts"
+    endpoint: "/v1beta/interactions"
+    pricing:
+      input_usd_per_1m: 0.50
+      output_usd_per_1m: 6.00
+      audio_tokens_per_second: 25
+      promo_until: "2026-12-31"
+  asr:
+    model: "gemini-3.5-transcribe"
+    endpoint: "/v1beta/interactions"
+    pricing:
+      input_usd_per_1m: 2.00
+      output_usd_per_1m: 12.00
+      audio_tokens_per_second: 25
+  text:
+    model: "gemini-3.5-flash-lite"
+    pricing:
+      input_usd_per_1m: 0.30
+      output_usd_per_1m: 2.50
+    max_output_tokens: 65536

@@ -1,0 +1,13 @@
+# Phase 1 — đúng một Giọng cho cả Dẫn thơ và Bài thơ (ADR-0004).
+# Chốt bằng audition 2026-11-29. Nghe lại: audition/vi-vn-csagent-2.wav
+selected: vi-vn-csagent-2
+
+voices:
+  - provider: gemini
+    model: gemini-3.8-flash-tts
+    voice_id: vi-vn-csagent-2
+    label: "Call Center Agent 2 — nữ, trầm"
+    gender: female
+    pitch: low
+    f0_band: [158, 198]   # median đo được 177.8 Hz, ±20 Hz
+    notes: "region VN, accent Vietnamese; 'resonant and witty'; 53t Social Worker; audition 2026-11-29"

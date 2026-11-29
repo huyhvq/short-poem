@@ -1,0 +1,18 @@
+services:
+  # Docker Compose. (wslc chưa hỗ trợ compose — nếu dùng wslc, xem README.)
+  app:
+    build: .
+    image: short-poem:latest
+    working_dir: /app
+    # Mount source + .env + jobs/cache/audition/music vào container.
+    # .env KHÔNG được bake vào image; app đọc /app/.env lúc chạy.
+    volumes:
+      - .:/app
+    entrypoint: ["python", "-m"]
+    # Ví dụ:
+    #   docker compose run --rm app pipeline.render poem.txt --takes 3
+    #   docker compose run --rm app pytest
+    #   docker compose run --rm app pipeline.audition --out audition
+    #
+    # Nếu file output bị root sở hữu, chạy kèm UID/GID của bạn:
+    #   docker compose run --rm --user "$(id -u):$(id -g)" app pytest

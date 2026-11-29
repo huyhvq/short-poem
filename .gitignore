@@ -1,0 +1,20 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Runtime artifacts (generated)
+jobs/
+cache/
+audition/
+
+# User-provided music (not bundled with repo)
+music/

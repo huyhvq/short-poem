@@ -1,0 +1,25 @@
+.git
+.gitignore
+.dockerignore
+Dockerfile
+docker-compose.yml
+
+# Secrets — không bake vào image
+.env
+
+# Python
+.venv
+venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+
+# Runtime artifacts
+jobs
+cache
+audition
+music
+*.wav
+*.mp3
+*.pcm
