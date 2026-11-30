@@ -21,6 +21,9 @@ from .types import AudioResult, PauseEvent, TakeScore, TranscriptResult
 
 TAG_RE = re.compile(r"<[^>]+>")
 PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
+PAUSE_KINDS = ("ngat", "nghi_dong", "nghi_kho")
+WORD_ALIGN_MIN_TOLERANCE = 2
+WORD_ALIGN_RELATIVE_TOLERANCE = 0.15
 
 DEFAULT_SCORE_PATH = Path(__file__).resolve().parent.parent / "presets" / "score.yaml"
 
@@ -154,7 +157,21 @@ def detect_silences(
     return silences
 
 
-def _expected_pause_words(plan: list[PauseEvent], syllable_counts: list[int]) -> list[tuple[PauseEvent, int]]:
+def _words_align(words: list[dict], syllable_counts: list[int]) -> bool:
+    total_syllables = sum(syllable_counts)
+    if not words or not total_syllables:
+        return False
+    tolerance = max(
+        WORD_ALIGN_MIN_TOLERANCE,
+        int(WORD_ALIGN_RELATIVE_TOLERANCE * total_syllables),
+    )
+    return abs(len(words) - total_syllables) <= tolerance
+
+
+def _expected_pause_words(
+    plan: list[PauseEvent], syllable_counts: list[int]
+) -> list[tuple[PauseEvent, int]]:
+    """Map từng boundary (kể cả Ngắt) sang index của Tiếng đứng trước nó."""
     cumulative: list[int] = []
     total = 0
     for count in syllable_counts:
@@ -162,24 +179,61 @@ def _expected_pause_words(plan: list[PauseEvent], syllable_counts: list[int]) ->
         total += count
     expected: list[tuple[PauseEvent, int]] = []
     for event in plan:
-        if event.kind not in ("nghi_dong", "nghi_kho"):
+        if event.kind not in PAUSE_KINDS:
             continue
         if event.line_index >= len(cumulative):
             continue
-        expected.append((event, cumulative[event.line_index] + event.syllable_position - 1))
+        expected.append(
+            (event, cumulative[event.line_index] + event.syllable_position - 1)
+        )
     return expected
 
 
-def _positional_pause_match(expected: list[tuple[PauseEvent, int]], words: list[dict], min_pause_s: float) -> int:
-    matched = 0
-    for _event, index in expected:
+def required_pause_s(
+    event: PauseEvent, *, min_pause_s: float, ngat_min_pause_s: float
+) -> float:
+    """Ngắt trong Dòng ngắn hơn Nghỉ dòng/Nghỉ khổ nên có ngưỡng riêng."""
+    return ngat_min_pause_s if event.kind == "ngat" else min_pause_s
+
+
+def _expected_gaps(
+    expected: list[tuple[PauseEvent, int]],
+    words: list[dict],
+    *,
+    min_pause_s: float,
+    ngat_min_pause_s: float,
+):
+    """Yield (event, index, end, gap, required) cho từng boundary đo được."""
+    for event, index in expected:
         if index < 0 or index + 1 >= len(words):
             continue
         end = words[index].get("end")
         nxt = words[index + 1].get("start")
-        if end is not None and nxt is not None and (nxt - end) >= min_pause_s:
-            matched += 1
-    return matched
+        if end is None or nxt is None:
+            continue
+        required = required_pause_s(
+            event, min_pause_s=min_pause_s, ngat_min_pause_s=ngat_min_pause_s
+        )
+        yield event, index, float(end), float(nxt) - float(end), required
+
+
+def _positional_pause_match(
+    expected: list[tuple[PauseEvent, int]],
+    words: list[dict],
+    *,
+    min_pause_s: float,
+    ngat_min_pause_s: float,
+) -> int:
+    return sum(
+        1
+        for _event, _index, _end, gap, required in _expected_gaps(
+            expected,
+            words,
+            min_pause_s=min_pause_s,
+            ngat_min_pause_s=ngat_min_pause_s,
+        )
+        if gap >= required
+    )
 
 
 def pause_structure(
@@ -187,24 +241,30 @@ def pause_structure(
     silences: list[dict],
     *,
     min_pause_s: float = 0.22,
+    ngat_min_pause_s: float = 0.15,
     words: list[dict] | None = None,
     syllable_counts: list[int] | None = None,
 ) -> dict:
-    boundary = [p for p in plan if p.kind in ("nghi_dong", "nghi_kho")]
+    boundary = [p for p in plan if p.kind in PAUSE_KINDS]
     expected = len(boundary)
     if expected == 0:
         return {"expected": 0, "actual": 0, "missing": 0, "ratio": 1.0, "gate_ok": True, "mode": "none"}
 
     mode = "count"
-    actual = len([s for s in silences if s["duration"] >= min_pause_s])
-    if words and syllable_counts:
-        total_syllables = sum(syllable_counts)
-        # Guard: word list phải khớp gần với số Tiếng, nếu không fallback đếm.
-        if total_syllables and abs(len(words) - total_syllables) <= max(2, int(0.15 * total_syllables)):
-            actual = _positional_pause_match(
-                _expected_pause_words(boundary, syllable_counts), words, min_pause_s
-            )
-            mode = "positional"
+    # Fallback đếm không map được loại boundary, nên giữ ngưỡng Nghỉ dòng/khổ
+    # (0,22s) để không vô tình chấp nhận pause quá ngắn.
+    actual = min(
+        expected,
+        len([s for s in silences if s["duration"] >= min_pause_s]),
+    )
+    if words and syllable_counts and _words_align(words, syllable_counts):
+        actual = _positional_pause_match(
+            _expected_pause_words(boundary, syllable_counts),
+            words,
+            min_pause_s=min_pause_s,
+            ngat_min_pause_s=ngat_min_pause_s,
+        )
+        mode = "positional"
 
     missing = max(0, expected - actual)
     ratio = min(actual, expected) / expected
@@ -216,6 +276,153 @@ def pause_structure(
         "gate_ok": ratio >= 0.8,
         "mode": mode,
     }
+
+
+# ---------------------------------------------------------------- pause repair
+
+def _insert_silences(
+    pcm: bytes,
+    *,
+    channels: int,
+    sampwidth: int,
+    zero_bytes_by_offset: dict[int, int],
+) -> bytes:
+    """Chèn zero-frame tại byte offset, duyệt từ phải sang trái để offset cũ không lệch."""
+    frame_bytes = channels * sampwidth
+    normalized: dict[int, int] = {}
+    for raw_offset, nbytes in zero_bytes_by_offset.items():
+        offset = min(max(raw_offset, 0), len(pcm))
+        offset -= offset % frame_bytes
+        normalized[offset] = max(normalized.get(offset, 0), nbytes)
+    pieces: list[bytes] = []
+    prev = len(pcm)
+    for offset in sorted(normalized, reverse=True):
+        pieces.append(pcm[offset:prev])
+        pieces.append(b"\x00" * normalized[offset])
+        prev = offset
+    pieces.append(pcm[:prev])
+    pieces.reverse()
+    return b"".join(pieces)
+
+
+def repair_take_pauses(
+    pcm: bytes,
+    sample_rate: int,
+    *,
+    channels: int = 1,
+    sampwidth: int = 2,
+    plan: list[PauseEvent],
+    words: list[dict],
+    syllable_counts: list[int],
+    thresholds: dict,
+) -> tuple[bytes, list[dict], list[dict]]:
+    """Pause repair bằng word timestamps: chèn silence đủ ngưỡng, không gọi lại TTS.
+
+    Chỉ chạy khi pause gate < 80% và word list khớp số Tiếng. Trả PCM mới, log
+    repair và word timestamps đã dịch theo silence để lần chấm lại thấy gap mới.
+    """
+    if not words or not syllable_counts or not _words_align(words, syllable_counts):
+        return pcm, [], words
+
+    min_pause_s = float(thresholds["pause"]["min_pause_s"])
+    ngat_min_pause_s = float(thresholds["pause"]["ngat_min_pause_s"])
+    silences = detect_silences(
+        pcm,
+        sample_rate,
+        threshold_db=thresholds["silence"]["threshold_db"],
+        min_silence_s=ngat_min_pause_s,
+        frame_ms=thresholds["silence"]["frame_ms"],
+    )
+    gate = pause_structure(
+        plan,
+        silences,
+        min_pause_s=min_pause_s,
+        ngat_min_pause_s=ngat_min_pause_s,
+        words=words,
+        syllable_counts=syllable_counts,
+    )
+    if gate["gate_ok"]:
+        return pcm, [], words
+
+    frame_bytes = channels * sampwidth
+    zero_bytes_by_offset: dict[int, int] = {}
+    inserted_s_by_time: dict[float, float] = {}
+    repairs: list[dict] = []
+    expected = _expected_pause_words(plan, syllable_counts)
+    for event, index, end, gap, required in _expected_gaps(
+        expected,
+        words,
+        min_pause_s=min_pause_s,
+        ngat_min_pause_s=ngat_min_pause_s,
+    ):
+        if gap >= required:
+            continue
+        need_s = required - gap
+        frames = int(math.ceil(need_s * sample_rate))
+        inserted_s = frames / sample_rate
+        offset = int(round(end * sample_rate)) * frame_bytes
+        if offset > len(pcm):
+            continue
+        zero_bytes_by_offset[offset] = max(
+            zero_bytes_by_offset.get(offset, 0), frames * frame_bytes
+        )
+        inserted_s_by_time[end] = max(
+            inserted_s_by_time.get(end, 0.0), inserted_s
+        )
+        repairs.append(
+            {
+                "kind": event.kind,
+                "line_index": event.line_index,
+                "syllable_position": event.syllable_position,
+                "word_index": index,
+                "at_s": end,
+                "gap_s": gap,
+                "required_s": required,
+                "inserted_s": inserted_s,
+            }
+        )
+
+    if not repairs:
+        return pcm, [], words
+
+    # Word sau boundary phải dịch theo silence vừa chèn, nếu không lần chấm lại
+    # vẫn thấy gap cũ và pause gate không cải thiện.
+    ordered = sorted(inserted_s_by_time.items())
+    shifted_words: list[dict] = []
+    for word in words:
+        start = word.get("start")
+        if start is None:
+            shifted_words.append(dict(word))
+            continue
+        delta = sum(amount for at, amount in ordered if at <= float(start) + 1e-9)
+        moved = dict(word)
+        moved["start"] = float(start) + delta
+        if word.get("end") is not None:
+            moved["end"] = float(word["end"]) + delta
+        shifted_words.append(moved)
+
+    # Verify bằng word timestamps đã dịch, không chỉ tin vào phép chèn.
+    for repair in repairs:
+        index = int(repair["word_index"])
+        if 0 <= index and index + 1 < len(shifted_words):
+            gap_after = float(shifted_words[index + 1]["start"]) - float(
+                shifted_words[index]["end"]
+            )
+            repair["gap_after_s"] = gap_after
+            repair["verified"] = gap_after >= float(repair["required_s"]) - 1e-9
+        else:
+            repair["verified"] = False
+
+    return (
+        _insert_silences(
+            pcm,
+            channels=channels,
+            sampwidth=sampwidth,
+            zero_bytes_by_offset=zero_bytes_by_offset,
+        ),
+        repairs,
+        shifted_words,
+    )
 
 
 # ---------------------------------------------------------------- component scores
@@ -315,6 +522,7 @@ def score_take(
     voice_entry: dict,
     thresholds: dict,
     lufs: float | None = None,
+    pause_repair: list[dict] | None = None,
 ) -> TakeScore:
     if transcript is None:
         return TakeScore(
@@ -329,6 +537,8 @@ def score_take(
 
     weights = thresholds["weights"]
     notes: list[str] = []
+    min_pause_s = float(thresholds["pause"]["min_pause_s"])
+    ngat_min_pause_s = float(thresholds["pause"]["ngat_min_pause_s"])
 
     cer_value = character_error_rate(context.speech_text, transcript.text)
     cer_component = max(0.0, 1.0 - cer_value / max(thresholds["hard_fail"]["cer"], 1e-9))
@@ -337,13 +547,14 @@ def score_take(
         audio.audio,
         audio.sample_rate,
         threshold_db=thresholds["silence"]["threshold_db"],
-        min_silence_s=thresholds["pause"]["min_pause_s"],
+        min_silence_s=ngat_min_pause_s,
         frame_ms=thresholds["silence"]["frame_ms"],
     )
     pauses = pause_structure(
         context.pause_plan,
         silences,
-        min_pause_s=thresholds["pause"]["min_pause_s"],
+        min_pause_s=min_pause_s,
+        ngat_min_pause_s=ngat_min_pause_s,
         words=transcript.words,
         syllable_counts=context.syllable_counts,
     )
@@ -390,6 +601,7 @@ def score_take(
         audio.sample_rate,
         tail_ms=thresholds["integrity"]["tail_ms"],
         tail_dbfs=thresholds["integrity"]["tail_dbfs"],
+        click_limit=float(thresholds["integrity"]["click_limit"]),
     )
     notes.extend(integrity_notes)
 
@@ -415,8 +627,22 @@ def score_take(
         notes.append(f"thiếu {pauses['missing']} pause so với Pause plan")
     elif pauses["missing"] > 0:
         notes.append(f"thiếu {pauses['missing']} pause")
+    repairs = list(pause_repair or [])
     if not pauses["gate_ok"]:
-        notes.append(f"pause gate {pauses['ratio']:.0%} < 80% — cần pause repair (M3)")
+        if repairs:
+            notes.append(
+                f"pause gate {pauses['ratio']:.0%} < 80% — vẫn cần pause repair"
+            )
+        else:
+            notes.append(
+                f"pause gate {pauses['ratio']:.0%} < 80% — không repair được "
+                "(thiếu word timestamps hoặc không khớp số Tiếng)"
+            )
+    if repairs:
+        verified = sum(1 for repair in repairs if repair.get("verified", True))
+        notes.append(f"đã pause repair {verified}/{len(repairs)} boundary")
+        if verified < len(repairs):
+            notes.append("pause repair chưa đạt ngưỡng ở một số boundary")
 
     metrics = {
         "cer": cer_value,
@@ -432,6 +658,7 @@ def score_take(
         "pause_missing": pauses["missing"],
         "pause_mode": pauses["mode"],
         "pause_gate_ok": pauses["gate_ok"],
+        "pause_repair": repairs,
         "duration_s": audio.duration_s,
         "syllables": syllables,
     }
@@ -446,8 +673,37 @@ def score_take(
     )
 
 
-def auto_pick(scores: list[TakeScore]) -> int | None:
-    eligible = [s for s in scores if not s.hard_fail and not s.unscored]
-    if not eligible:
-        return None
-    return max(eligible, key=lambda s: s.total).take_index
+@dataclass(frozen=True)
+class PickResult:
+    take_index: int | None
+    mode: str | None  # "auto" | "best_effort" | None
+    reason: str = ""
+
+
+def auto_pick(scores: list[TakeScore]) -> PickResult:
+    """Chọn Take tốt nhất; khi mọi Take Hard-fail thì trả best-effort kèm lý do."""
+    scored = [s for s in scores if not s.unscored]
+    if not scored:
+        if scores:
+            reason = (
+                f"Tất cả {len(scores)} Take đều Unscored (ASR lỗi); "
+                "không chọn Auto-pick."
+            )
+        else:
+            reason = "Không có Take nào để chấm."
+        return PickResult(None, None, reason)
+
+    eligible = [s for s in scored if not s.hard_fail]
+    if eligible:
+        best = max(eligible, key=lambda s: s.total)
+        return PickResult(best.take_index, "auto")
+
+    best = max(scored, key=lambda s: s.total)
+    return PickResult(
+        best.take_index,
+        "best_effort",
+        (
+            f"Tất cả {len(scored)} Take đều Hard-fail; chọn Take {best.take_index + 1} "
+            f"điểm cao nhất ({best.total:.3f}) làm best-effort. Nên render thêm Take."
+        ),
+    )

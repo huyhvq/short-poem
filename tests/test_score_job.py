@@ -252,14 +252,73 @@ async def test_score_job_unscored_when_asr_fails(tmp_path):
 
     assert scores[0].unscored is True
     assert payload["selected_take"] is None
-    assert payload["selected_mode"] == "best_effort"
+    assert payload["selected_mode"] is None
     manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["selected_mode"] == "best_effort"
+    assert manifest["selected_mode"] is None
+    assert "Unscored" in manifest["selected_reason"]
     assert manifest["takes"][0]["score"]["unscored"] is True
     assert manifest["takes"][0]["transcript"] is None
     assert manifest["takes"][0]["asr_status"] == "unscored"
     assert manifest["takes"][0]["asr_cost_usd"] == 0.0
     assert manifest["takes"][0]["asr_attempt_cost_usd"] == 0.0
+
+
+async def test_score_job_best_effort_when_all_takes_hard_fail(tmp_path):
+    job = _make_job(tmp_path)
+    payload, scores = await score_job(
+        job,
+        asr_provider=FakeASRProvider(transcript="hoàn toàn sai lệch"),
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+
+    assert scores[0].hard_fail is True
+    assert payload["selected_take"] == 0
+    assert payload["selected_mode"] == "best_effort"
+    assert payload["selected_reason"]
+
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["selected_take"] == 0
+    assert manifest["selected_mode"] == "best_effort"
+    assert manifest["selected_reason"]
+    assert manifest["takes"][0]["selected"] is True
+
+
+async def test_score_job_repairs_pauses_and_updates_audio(tmp_path):
+    job = _make_job(tmp_path)
+    words = []
+    t = 0.0
+    for i in range(14):
+        start = t
+        end = t + 0.08
+        words.append({"text": f"w{i}", "start": start, "end": end})
+        t = end + 0.01
+    # Boundary sau Tiếng thứ 6 (index 5) chỉ có 0,05s -> phải repair lên 0,22s.
+    words[5]["end"] = 0.50
+    words[6]["start"] = 0.55
+    original = (job / "take1.wav").read_bytes()
+
+    await score_job(
+        job,
+        asr_provider=FakeASRProvider(transcript=TRANSCRIPT, words=words),
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+
+    repaired = (job / "take1.wav").read_bytes()
+    assert len(repaired) > len(original)
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    take = manifest["takes"][0]
+    assert take["score"]["metrics"]["pause_repair"]
+    assert take["score"]["metrics"]["pause_repair"][0]["verified"] is True
+    assert take["score"]["metrics"]["pause_gate_ok"] is True
+    assert take["score"]["metrics"]["pause_actual"] == 1
+    assert take["duration_s"] == pytest.approx(
+        take["score"]["metrics"]["duration_s"]
+    )
+    assert take["duration_s"] > 1.5
 
 
 async def test_score_job_keeps_failed_asr_attempt_cost(tmp_path):

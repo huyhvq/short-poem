@@ -114,6 +114,7 @@ def new_manifest(
         "errors": [],
         "selected_take": None,
         "selected_mode": None,
+        "selected_reason": "",
         "intro": {
             "enabled": False,
             "text": "",
@@ -365,6 +366,8 @@ def normalize_manifest(raw: Any, *, job_dir: Path | str) -> dict[str, Any]:
     if mode not in SELECTED_MODES:
         mode = "auto" if selected is not None else None
     manifest["selected_mode"] = mode
+    reason = manifest.get("selected_reason")
+    manifest["selected_reason"] = reason if isinstance(reason, str) else ""
     for take in manifest["takes"]:
         take["selected"] = selected is not None and take["index"] == selected
 

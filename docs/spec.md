@@ -127,16 +127,16 @@ Mọi truy cập model đi qua adapter `TTSProvider`, `ASRProvider`, `TextProvid
 
 - ASR-CER so với **Văn bản đọc**, không so với **Văn bản gốc**; bỏ dấu, lowercase, bỏ punctuation trước khi so.
 - Không dùng chính **Bài thơ** làm bias/keyterms cho ASR khi chấm CER, để không che lỗi nuốt chữ.
-- Cấu trúc pause so với **Pause plan**, không so với số **Dòng**.
+- Cấu trúc pause so với **Pause plan**, không so với số **Dòng**; **Ngắt** trong Dòng cần ≥ 0,15 giây, **Nghỉ dòng**/**Nghỉ khổ** cần ≥ 0,22 giây.
 - Tempo: tổng giây / tổng **Tiếng** trong khoảng 0,38–0,52; ngoài khoảng bị trừ điểm.
 - F0 median theo `f0_band` của **Giọng**; phạt F0 std cao kiểu lên bổng.
 - Clean: LUFS, peak, noise floor, clip ratio.
 - Integrity: RMS cuối, click đầu, đuôi lửng.
 - Hard-fail: CER > 0,08; clip > 0,5%; thiếu ≥2 pause theo plan.
 - ASR lỗi → **Take** **Unscored**, không fail **Job**.
-- **Auto-pick** = **Score** cao nhất trong các take không **Hard-fail**; người dùng override 1 click.
+- **Auto-pick** = **Score** cao nhất trong các take không **Hard-fail**; người dùng override 1 click. Nếu mọi take đều **Hard-fail**, chọn take điểm cao nhất làm **best-effort** kèm lý do (`selected_mode: best_effort`).
 - Score breakdown và lý do trừ điểm hiện trong UI và manifest.
-- Word timestamps của ASR dùng cho pause repair khi gate <80% boundary đạt 0,22 giây; repair không gọi lại TTS.
+- Word timestamps của ASR dùng cho pause repair khi gate <80% boundary đạt ngưỡng (0,22 giây cho Nghỉ dòng/Nghỉ khổ, 0,15 giây cho Ngắt); repair chèn silence vào PCM, dịch word timestamps, cập nhật duration rồi mới tính lại pause gate/Hard-fail; không gọi lại TTS.
 
 ### Mix
 

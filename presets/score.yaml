@@ -16,6 +16,7 @@ pitch:
 
 pause:
   min_pause_s: 0.22
+  ngat_min_pause_s: 0.15
   missing_hard_fail: 2
 
 hard_fail:
@@ -31,6 +32,7 @@ clean:
 integrity:
   tail_ms: 120
   tail_dbfs: -35.0
+  click_limit: 0.5
 
 silence:
   threshold_db: -40.0

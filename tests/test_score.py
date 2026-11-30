@@ -9,6 +9,7 @@ from pipeline.score import (
     load_thresholds,
     normalize_for_cer,
     pause_structure,
+    repair_take_pauses,
     score_take,
     strip_tags,
     tempo_score,
@@ -237,7 +238,163 @@ def test_tempo_note_when_too_fast():
 def test_auto_pick_skips_hard_fail():
     hard = TakeScore(take_index=0, total=0.9, breakdown={}, hard_fail=True)
     ok = TakeScore(take_index=1, total=0.5, breakdown={}, hard_fail=False)
-    assert auto_pick([hard, ok]) == 1
-    assert auto_pick([hard]) is None
-    unscored = TakeScore(take_index=2, total=0.0, breakdown={}, hard_fail=False, unscored=True)
-    assert auto_pick([unscored]) is None
+    pick = auto_pick([hard, ok])
+    assert pick.take_index == 1
+    assert pick.mode == "auto"
+    assert pick.reason == ""
+
+
+def test_auto_pick_best_effort_when_all_hard_fail():
+    a = TakeScore(take_index=0, total=0.4, breakdown={}, hard_fail=True)
+    b = TakeScore(take_index=1, total=0.6, breakdown={}, hard_fail=True)
+    pick = auto_pick([a, b])
+    assert pick.take_index == 1
+    assert pick.mode == "best_effort"
+    assert "Hard-fail" in pick.reason
+
+
+def test_auto_pick_ignores_unscored():
+    unscored = TakeScore(
+        take_index=2, total=0.0, breakdown={}, hard_fail=False, unscored=True
+    )
+    pick = auto_pick([unscored])
+    assert pick.take_index is None
+    assert pick.mode is None
+
+
+def test_pause_structure_includes_ngat_with_own_threshold():
+    plan = [
+        PauseEvent("ngat", 0, 2, 0.15),
+        PauseEvent("nghi_dong", 0, 4, 0.35),
+    ]
+    words = [
+        {"text": "a", "start": 0.0, "end": 0.3},
+        {"text": "b", "start": 0.3, "end": 0.6},
+        {"text": "c", "start": 0.76, "end": 1.0},  # Ngắt 0,16s >= 0,15s
+        {"text": "d", "start": 1.0, "end": 1.3},
+        {"text": "e", "start": 1.55, "end": 1.8},  # Nghỉ dòng 0,25s >= 0,22s
+    ]
+    result = pause_structure(
+        plan,
+        [],
+        min_pause_s=0.22,
+        ngat_min_pause_s=0.15,
+        words=words,
+        syllable_counts=[4],
+    )
+    assert result["mode"] == "positional"
+    assert result["expected"] == 2
+    assert result["actual"] == 2
+    assert result["missing"] == 0
+
+
+def test_pause_structure_detects_missing_ngat():
+    plan = [PauseEvent("ngat", 0, 2, 0.15)]
+    words = [
+        {"text": "a", "start": 0.0, "end": 0.3},
+        {"text": "b", "start": 0.3, "end": 0.6},
+        {"text": "c", "start": 0.7, "end": 1.0},  # chỉ 0,10s < 0,15s
+    ]
+    result = pause_structure(
+        plan,
+        [],
+        min_pause_s=0.22,
+        ngat_min_pause_s=0.15,
+        words=words,
+        syllable_counts=[3],
+    )
+    assert result["mode"] == "positional"
+    assert result["expected"] == 1
+    assert result["actual"] == 0
+    assert result["missing"] == 1
+
+
+def test_pause_repair_increases_gap_at_boundary():
+    pcm = _pcm(_tone(seconds=0.3), _silence(0.05), _tone(seconds=0.3))
+    words = [
+        {"text": "a", "start": 0.0, "end": 0.3},
+        {"text": "b", "start": 0.35, "end": 0.65},
+    ]
+    plan = [PauseEvent("nghi_dong", 0, 1, 0.35)]
+
+    repaired, repairs, shifted = repair_take_pauses(
+        pcm,
+        SR,
+        plan=plan,
+        words=words,
+        syllable_counts=[1],
+        thresholds=load_thresholds(),
+    )
+
+    assert repairs
+    assert repairs[0]["inserted_s"] == pytest.approx(0.17, abs=0.001)
+    assert repairs[0]["verified"] is True
+    assert len(repaired) > len(pcm)
+    assert shifted[0]["end"] == pytest.approx(0.3)
+    assert shifted[1]["start"] == pytest.approx(0.52, abs=0.001)
+    silences = detect_silences(repaired, SR, threshold_db=-40.0, min_silence_s=0.22)
+    assert any(s["duration"] >= 0.22 for s in silences)
+
+
+def test_hard_fail_when_two_ngat_boundaries_missing():
+    plan = [
+        PauseEvent("ngat", 0, 2, 0.15),
+        PauseEvent("ngat", 1, 2, 0.15),
+    ]
+    words = [
+        {"text": str(i), "start": i * 0.2, "end": i * 0.2 + 0.15}
+        for i in range(8)
+    ]
+    score = score_take(
+        take_index=0,
+        audio=_audio(_tone(seconds=1.0)),
+        transcript=TranscriptResult(text="trăm năm trong cõi người ta"),
+        context=ScoreContext(
+            speech_text="trăm năm trong cõi người ta",
+            pause_plan=plan,
+            syllable_counts=[4, 4],
+        ),
+        voice_entry=VOICE,
+        thresholds=load_thresholds(),
+        lufs=-16.0,
+    )
+    assert score.breakdown["pauses"] == 0.0
+    assert score.hard_fail is True
+    assert any("thiếu 2 pause" in note for note in score.notes)
+
+
+def test_click_limit_read_from_preset(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    click = np.array([0, 30000, -30000, 0] + [0] * 200, dtype=np.int16)
+    pcm = _pcm(click, _tone(seconds=0.4))
+    ctx = _ctx(boundaries=0, syllables=[1])
+
+    thresholds = load_thresholds()
+    thresholds["integrity"]["click_limit"] = 0.01
+    low_path = tmp_path / "low.yaml"
+    low_path.write_text(yaml.safe_dump(thresholds), encoding="utf-8")
+    low = score_take(
+        take_index=0,
+        audio=_audio(pcm),
+        transcript=TranscriptResult(text=ctx.speech_text),
+        context=ctx,
+        voice_entry=VOICE,
+        thresholds=load_thresholds(low_path),
+        lufs=-16.0,
+    )
+
+    thresholds["integrity"]["click_limit"] = 2.0
+    high_path = tmp_path / "high.yaml"
+    high_path.write_text(yaml.safe_dump(thresholds), encoding="utf-8")
+    high = score_take(
+        take_index=0,
+        audio=_audio(pcm),
+        transcript=TranscriptResult(text=ctx.speech_text),
+        context=ctx,
+        voice_entry=VOICE,
+        thresholds=load_thresholds(high_path),
+        lufs=-16.0,
+    )
+
+    assert "click đầu" in low.notes
+    assert "click đầu" not in high.notes

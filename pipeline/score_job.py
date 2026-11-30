@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import asr  # noqa: F401  (đăng ký provider "gemini")
-from .audio import wav_bytes_to_pcm, wav_duration_s
+from .audio import pcm_to_wav_bytes, wav_bytes_to_pcm, wav_duration_s
 from .config import REPO_ROOT, Config
 from .jobstore import (
     JobStore,
@@ -26,7 +26,13 @@ from .jobstore import (
 )
 from .loudness import measure_lufs
 from .provider import available_asr, make_asr
-from .score import ScoreContext, auto_pick, load_thresholds, score_take
+from .score import (
+    ScoreContext,
+    auto_pick,
+    load_thresholds,
+    repair_take_pauses,
+    score_take,
+)
 from .types import (
     AudioResult,
     Cost,
@@ -66,6 +72,15 @@ def require_score_capabilities(asr_provider, pause_plan: list[PauseEvent]) -> No
             "Score cần word timestamps cho pause repair vì Pause plan có Nghỉ dòng/Nghỉ khổ. "
             "Dùng ASR provider hỗ trợ word timestamps."
         )
+
+
+def _transcript_payload(transcript: TranscriptResult) -> dict:
+    return {
+        "text": transcript.text,
+        "words": transcript.words,
+        "cost": asdict(transcript.cost) if transcript.cost else None,
+        "request_id": transcript.request_id,
+    }
 
 
 async def score_job(
@@ -193,13 +208,9 @@ async def _score_job_impl(
                 asr_error = str(exc)
                 attempts = list(getattr(exc, "attempts", []))
             if transcript is not None:
-                stored_transcript = {
-                    "text": transcript.text,
-                    "words": transcript.words,
-                    "cost": asdict(transcript.cost) if transcript.cost else None,
-                    "request_id": transcript.request_id,
-                }
-                store.write_json(f"asr/take{index + 1}.json", stored_transcript)
+                store.write_json(
+                    f"asr/take{index + 1}.json", _transcript_payload(transcript)
+                )
                 attempts = transcript.attempts
 
         if reused or transcript is None:
@@ -264,6 +275,31 @@ async def _score_job_impl(
                 )
             )
 
+        repairs: list[dict] = []
+        if transcript is not None and transcript.words:
+            repaired_pcm, repairs, repaired_words = repair_take_pauses(
+                pcm,
+                sample_rate,
+                channels=channels,
+                sampwidth=sampwidth,
+                plan=context.pause_plan,
+                words=transcript.words,
+                syllable_counts=context.syllable_counts,
+                thresholds=thresholds,
+            )
+            if repairs:
+                # Repair ghi đè WAV gốc: không gọi lại TTS, chỉ chèn silence.
+                pcm = repaired_pcm
+                transcript.words = repaired_words
+                duration = wav_duration_s(pcm, sample_rate, channels, sampwidth)
+                wav_path.write_bytes(
+                    pcm_to_wav_bytes(pcm, sample_rate, channels, sampwidth)
+                )
+                # Lưu word timestamps đã dịch để lần chấm lại không thấy gap cũ.
+                store.write_json(
+                    f"asr/take{index + 1}.json", _transcript_payload(transcript)
+                )
+
         audio = AudioResult(
             audio=pcm,
             format="pcm",
@@ -282,15 +318,13 @@ async def _score_job_impl(
             voice_entry=voice_entry,
             thresholds=thresholds,
             lufs=lufs,
+            pause_repair=repairs,
         )
         scores.append(score)
 
         if transcript is not None:
             transcript_payload = {
-                "text": transcript.text,
-                "words": transcript.words,
-                "cost": asdict(transcript.cost) if transcript.cost else None,
-                "request_id": transcript.request_id,
+                **_transcript_payload(transcript),
                 "attempts": [asdict(attempt) for attempt in transcript.attempts],
                 "reused": reused,
             }
@@ -311,10 +345,13 @@ async def _score_job_impl(
             "asr_status": asr_status,
             "asr_cost_usd": attributed,
             "asr_attempt_cost_usd": attempt_cost,
+            "duration_s": duration,
         }
 
-    selected = auto_pick(scores)
-    selected_mode = "auto" if selected is not None else ("best_effort" if scores else None)
+    pick = auto_pick(scores)
+    selected = pick.take_index
+    selected_mode = pick.mode
+    selected_reason = pick.reason
     total_asr = sum(asr_cost_by_take.values())
     run_asr = sum(asr_billed_by_take.values())
     attempt_asr = sum(asr_attempt_cost_by_take.values())
@@ -323,6 +360,7 @@ async def _score_job_impl(
         "scores": [asdict(score) for score in scores],
         "selected_take": selected,
         "selected_mode": selected_mode,
+        "selected_reason": selected_reason,
         "asr_cost_usd": run_asr,
         "asr_total_cost_usd": total_asr,
         "asr_attempt_cost_usd": attempt_asr,
@@ -343,6 +381,7 @@ async def _score_job_impl(
         current["scores"] = payload["scores"]
         current["selected_take"] = selected
         current["selected_mode"] = selected_mode
+        current["selected_reason"] = selected_reason
         current["asr_cost_usd"] = total_asr
         current["asr_attempt_cost_usd"] = attempt_asr
         current["asr_cost_by_take"] = asr_cost_by_take
@@ -446,7 +485,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"take{score.take_index + 1}: total={score.total:.3f} {state} breakdown={score.breakdown}")
         for note in score.notes:
             print(f"  - {note}")
-    print(f"selected_take={payload['selected_take']} asr_cost_usd={payload['asr_cost_usd']:.6f}")
+    print(
+        f"selected_take={payload['selected_take']} mode={payload['selected_mode']} "
+        f"asr_cost_usd={payload['asr_cost_usd']:.6f}"
+    )
+    if payload.get("selected_reason"):
+        print(f"  lý do: {payload['selected_reason']}")
     return 0
 
 

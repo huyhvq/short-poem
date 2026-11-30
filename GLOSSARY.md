@@ -122,6 +122,10 @@ _Avoid_: Reject
 **Take** có **Score** cao nhất trong số không **Hard-fail**, được chọn mặc định.
 _Avoid_: Best take, winner
 
+**Best-effort Take**:
+**Take** có **Score** cao nhất trong nhóm **Hard-fail**, chỉ được chọn khi mọi **Take** đều **Hard-fail**; manifest ghi `selected_mode: best_effort` kèm lý do.
+_Avoid_: Fallback take, consolation
+
 **Unscored**:
 Trạng thái của một **Take** khi ASR không chạy được; take vẫn dùng được nhưng không có **Score**.
 _Avoid_: Failed score
