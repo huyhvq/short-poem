@@ -19,6 +19,7 @@ from .config import REPO_ROOT, Config
 from .jobstore import (
     JobStore,
     cost_breakdown,
+    infer_state,
     make_error_entry,
     record_error,
     stage_finished,
@@ -122,24 +123,11 @@ async def score_job(
         def fail_score(current: dict) -> dict:
             stage_finished(current, "score", error=str(exc))
             record_error(current, "score", exc)
-            current["state"] = _state_from_failed_stages(current)
+            current["state"] = infer_state(current)
             return current
 
         store.update(fail_score)
         raise
-
-
-def _state_from_failed_stages(manifest: dict) -> str:
-    failed = {
-        name
-        for name, stage in manifest.get("stages", {}).items()
-        if stage.get("status") == "failed"
-    }
-    if not failed:
-        return "done"
-    if "intro" in failed or not manifest.get("takes"):
-        return "failed"
-    return "partial"
 
 
 async def _score_job_impl(
@@ -407,7 +395,7 @@ async def _score_job_impl(
         current["errors"].extend(errors)
 
         stage_finished(current, "score")
-        current["state"] = _state_from_failed_stages(current)
+        current["state"] = infer_state(current)
         return current
 
     store.update(finish_score)

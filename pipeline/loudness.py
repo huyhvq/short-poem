@@ -1,6 +1,6 @@
-"""Đo LUFS bằng ffmpeg `ebur128` (fallback None nếu thiếu ffmpeg).
+"""Đo LUFS/true peak bằng ffmpeg `ebur128` (fallback None nếu thiếu ffmpeg).
 
-Không dùng cho unit test thuần; `score_job` gọi khi có ffmpeg.
+Không dùng cho unit test thuần; `score_job` và `mix` gọi khi có ffmpeg.
 """
 from __future__ import annotations
 
@@ -8,13 +8,25 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 
 from .audio import pcm_to_wav_bytes
 
 _LUFS_RE = re.compile(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS")
+_TRUE_PEAK_RE = re.compile(
+    r"True peak:\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.DOTALL
+)
 
 
-def measure_lufs(pcm: bytes, sample_rate: int, channels: int = 1, sampwidth: int = 2) -> float | None:
+@dataclass(frozen=True)
+class LoudnessMeasurement:
+    integrated_lufs: float | None
+    true_peak_db: float | None
+
+
+def _ebur128_stderr(
+    pcm: bytes, sample_rate: int, channels: int, sampwidth: int
+) -> str:
     if not shutil.which("ffmpeg"):
         # spec §Runtime: ffmpeg/ffprobe là dependency hệ thống -> fail-fast, không degrade im lặng.
         raise RuntimeError(
@@ -50,5 +62,26 @@ def measure_lufs(pcm: bytes, sample_rate: int, channels: int = 1, sampwidth: int
             os.unlink(tmp.name)
         except OSError:
             pass
-    matches = _LUFS_RE.findall(proc.stderr)
-    return float(matches[-1]) if matches else None
+    return proc.stderr
+
+
+def measure_ebur128(
+    pcm: bytes,
+    sample_rate: int,
+    channels: int = 1,
+    sampwidth: int = 2,
+) -> LoudnessMeasurement:
+    """Đo integrated loudness + true peak của PCM (None nếu không đo được)."""
+    stderr = _ebur128_stderr(pcm, sample_rate, channels, sampwidth)
+    matches = _LUFS_RE.findall(stderr)
+    peak = _TRUE_PEAK_RE.search(stderr)
+    return LoudnessMeasurement(
+        integrated_lufs=float(matches[-1]) if matches else None,
+        true_peak_db=float(peak.group(1)) if peak else None,
+    )
+
+
+def measure_lufs(
+    pcm: bytes, sample_rate: int, channels: int = 1, sampwidth: int = 2
+) -> float | None:
+    return measure_ebur128(pcm, sample_rate, channels, sampwidth).integrated_lufs

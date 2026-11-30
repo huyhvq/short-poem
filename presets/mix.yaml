@@ -1,0 +1,118 @@
+# Preset mix — tham số DSP cho Final (spec §Mix).
+# Mọi ngưỡng/thời lượng/độ lớn nằm ở đây; pipeline/mix.py chỉ đọc, không hardcode.
+selected: san_khau
+
+# Định dạng export: WAV 48 kHz stereo + MP3 320 kbps (spec §Mix).
+export:
+  sample_rate: 48000
+  channels: 2
+  mp3_bitrate: "320k"
+
+presets:
+  san_khau:
+    label: "Sân khấu"
+    music_db: -22.0
+    highpass_hz: 85.0
+    voice_loudnorm:
+      integrated_lufs: -18.0
+      true_peak_db: -3.0
+      range_lu: 11.0
+    music_fade_in_s: 1.5
+    music_fade_out_s: 2.5
+    ducking:
+      threshold: 0.05
+      ratio: 8.0
+      attack_ms: 20.0
+      release_ms: 300.0
+    reverb:
+      in_gain: 0.8
+      out_gain: 0.9
+      delays_ms: [38, 57]
+      decays: [0.35, 0.22]
+    master:
+      integrated_lufs: -14.0
+      true_peak_db: -1.0
+      range_lu: 11.0
+      offset_db: 0.0
+    limiter_ceiling_db: -1.0
+    fade_out_s: 2.5
+
+  tho_am:
+    label: "Thơ ấm"
+    music_db: -20.0
+    highpass_hz: 80.0
+    voice_loudnorm:
+      integrated_lufs: -18.0
+      true_peak_db: -3.0
+      range_lu: 11.0
+    music_fade_in_s: 2.0
+    music_fade_out_s: 3.0
+    ducking:
+      threshold: 0.06
+      ratio: 6.0
+      attack_ms: 30.0
+      release_ms: 350.0
+    reverb:
+      in_gain: 0.75
+      out_gain: 0.85
+      delays_ms: [52, 81]
+      decays: [0.30, 0.20]
+    master:
+      integrated_lufs: -14.0
+      true_peak_db: -1.0
+      range_lu: 11.0
+      offset_db: 0.3
+    limiter_ceiling_db: -1.0
+    fade_out_s: 3.0
+
+  thien_tram:
+    label: "Thiền trầm"
+    music_db: -25.0
+    highpass_hz: 100.0
+    voice_loudnorm:
+      integrated_lufs: -18.0
+      true_peak_db: -3.0
+      range_lu: 11.0
+    music_fade_in_s: 3.0
+    music_fade_out_s: 4.0
+    ducking:
+      threshold: 0.04
+      ratio: 10.0
+      attack_ms: 25.0
+      release_ms: 450.0
+    reverb:
+      in_gain: 0.7
+      out_gain: 0.95
+      delays_ms: [70, 110, 150]
+      decays: [0.28, 0.20, 0.14]
+    master:
+      integrated_lufs: -14.0
+      true_peak_db: -1.0
+      range_lu: 11.0
+      offset_db: -0.3
+    limiter_ceiling_db: -1.0
+    fade_out_s: 2.5
+
+  san_khau_kho:
+    label: "Sân khấu khô (không nhạc, không reverb)"
+    music_db: null
+    highpass_hz: 80.0
+    voice_loudnorm:
+      integrated_lufs: -18.0
+      true_peak_db: -3.0
+      range_lu: 11.0
+    music_fade_in_s: 0.0
+    music_fade_out_s: 0.0
+    ducking:
+      threshold: 0.05
+      ratio: 8.0
+      attack_ms: 20.0
+      release_ms: 300.0
+    reverb: null
+    master:
+      integrated_lufs: -14.0
+      true_peak_db: -1.0
+      range_lu: 11.0
+      offset_db: 0.0
+    limiter_ceiling_db: -1.0
+    fade_out_s: 1.5

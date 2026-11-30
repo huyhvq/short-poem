@@ -25,6 +25,7 @@ from .config import Config
 from .jobstore import (
     JobStore,
     cost_breakdown,
+    infer_state,
     record_error,
     stage_finished,
 )
@@ -221,19 +222,6 @@ def _job_intro_context(manifest: dict, voice: str | None, style: str | None):
     return takes, resolved_voice, style, provider_name
 
 
-def _state_from_stages(manifest: dict) -> str:
-    failed = {
-        name
-        for name, stage in manifest.get("stages", {}).items()
-        if stage.get("status") == "failed"
-    }
-    if not failed:
-        return "done" if manifest.get("takes") else "queued"
-    if "intro" in failed or not manifest.get("takes"):
-        return "failed"
-    return "partial"
-
-
 async def retry_intro(
     job_dir: Path | str,
     *,
@@ -297,7 +285,7 @@ async def retry_intro(
             )
             current["cost_usd"] = current["cost"]["cost_usd"]
             current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
-            current["state"] = _state_from_stages(current)
+            current["state"] = infer_state(current)
             return current
 
         store.update(fail_intro)
@@ -357,7 +345,7 @@ async def retry_intro(
         )
         current["cost_usd"] = current["cost"]["cost_usd"]
         current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
-        current["state"] = _state_from_stages(current)
+        current["state"] = infer_state(current)
         return current
 
     updated = store.update(finish_intro)

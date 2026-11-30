@@ -299,14 +299,18 @@ def _normalize_errors(raw: Any) -> list[dict[str, Any]]:
     return errors
 
 
-def _infer_state(manifest: dict[str, Any]) -> str:
+def infer_state(manifest: dict[str, Any]) -> str:
+    """State suy ra từ stages/takes; dùng chung cho mọi stage sau render.
+
+    Dẫn thơ lỗi -> Job `failed` dù đã có **Take** (spec §Failure/retry); các stage
+    khác lỗi mà còn **Take** -> `partial`.
+    """
     failed = [
         name
         for name, stage in manifest["stages"].items()
         if stage.get("status") == "failed"
     ]
     if failed:
-        # Dẫn thơ lỗi -> Job failed dù đã có Take (spec §Failure/retry).
         if "intro" in failed or not manifest["takes"]:
             return "failed"
         return "partial"
@@ -395,7 +399,7 @@ def normalize_manifest(raw: Any, *, job_dir: Path | str) -> dict[str, Any]:
     manifest["cost_log"] = str(manifest.get("cost_log") or COST_LOG_NAME)
     manifest["errors"] = _normalize_errors(manifest.get("errors"))
     if manifest.get("state") not in JOB_STATES:
-        manifest["state"] = _infer_state(manifest)
+        manifest["state"] = infer_state(manifest)
     return manifest
 
 

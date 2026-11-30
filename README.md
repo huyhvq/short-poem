@@ -2,7 +2,7 @@
 
 Biến một bài thơ ngắn tiếng Việt (4–8 **Dòng**) thành audio đọc chậm, trầm, có **Dẫn thơ**, nhiều **Take**, chấm điểm và mix nhạc nền.
 
-> Trạng thái: **M1/M2 done** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick đã chạy thật; preview 0đ và **Dẫn thơ** (gợi ý/render/retry) đã có. Mix/Final, API, UI theo ticket còn lại trong `.scratch/short-poem/issues/`.
+> Trạng thái: **M1/M2 done + Mix/Final** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick đã chạy thật; preview 0đ, **Dẫn thơ** (gợi ý/render/retry) và **Preset mix** + **Final** WAV/MP3 đã có. API/UI theo ticket còn lại trong `.scratch/short-poem/issues/`.
 
 ## Chạy bằng Docker
 
@@ -27,6 +27,8 @@ dc pipeline.render poem.txt --takes 3 --voice <voice_id> --intro-text "Dẫn th�
 dc pipeline.intro suggest poem.txt --title "..." --author "..." --fake
 dc pipeline.intro render jobs/job-<id> --text "..." --fake
 dc pipeline.intro retry jobs/job-<id> --fake
+dc pipeline.mix jobs/job-<id> --preset san_khau
+dc pipeline.mix jobs/job-<id> --preset san_khau_kho
 ```
 
 > PowerShell: thay `--user "$(id -u):$(id -g)"` bằng ID của bạn, hoặc bỏ qua và chấp nhận file do root sở hữu.
@@ -61,6 +63,16 @@ dc pipeline.intro retry jobs/job-<id>                                          #
 
 **Dẫn thơ** lỗi → **Job** `failed` nhưng các **Take** vẫn được giữ; `pipeline.intro retry` render lại **Dẫn thơ** mà không gọi lại TTS cho **Take**. Tắt **Dẫn thơ** thì không có lời gọi text/TTS intro và **Job** không có điều kiện fail intro. Cost gợi ý ghi vào `cost.text`, cost TTS intro vào `cost.tts`, mọi **Attempt** vào `cost_log.jsonl`.
 
+### Mix + Final
+
+```sh
+dc pipeline.mix jobs/job-<id> --preset san_khau                       # cần MUSIC_PATH tồn tại
+dc pipeline.mix jobs/job-<id> --preset san_khau_kho                   # bản khô, không cần nhạc
+dc pipeline.mix jobs/job-<id> --preset tho_am --music music/khac.m4a --take 1
+```
+
+`presets/mix.yaml` có 4 **Preset mix**: `san_khau`, `tho_am`, `thien_tram`, `san_khau_kho`; mọi tham số DSP nằm trong YAML. Graph ffmpeg đúng thứ tự: highpass → loudnorm tạm → music volume/fade → `sidechaincompress` (music là main, voice là sidechain) → `amix normalize=0` → reverb `aecho` → master loudnorm −14 LUFS / −1 dBTP → limiter → fade out. Preset cần nhạc mà thiếu file → **Job** `partial` kèm đường dẫn mong đợi; **Take** vẫn giữ, sửa file rồi mix lại miễn phí (không gọi TTS). Final xuất `final.wav` 48 kHz stereo + `final.mp3` 320 kbps; `san_khau_kho` là bản khô để dựng video.
+
 ### Kết quả render
 
 Trong `jobs/job-<id>/`:
@@ -69,7 +81,8 @@ Trong `jobs/job-<id>/`:
 - `pause_plan.json` — **Pause plan**
 - `take1.wav`, `take2.wav`, … — từng **Take** (24 kHz mono)
 - `intro.wav` — **Dẫn thơ** (nếu bật), cùng **Giọng**/**Style** với **Bài thơ**
-- `manifest.json` — manifest v2: `job_id`, `state`, `stages`, từng Take (audio, provider, attempts, transcript, `asr_status`/`asr_cost_usd`/`asr_attempt_cost_usd`, score, selected), cost breakdown TTS/ASR/text, `errors`, `selected_take` + `selected_mode` + `selected_reason`, `intro` (enabled/text/audio/cost), `final`
+- `final.wav`, `final.mp3` — **Final** sau mix (nếu chạy `pipeline.mix`), WAV 48 kHz stereo + MP3 320 kbps
+- `manifest.json` — manifest v2: `job_id`, `state`, `stages`, từng Take (audio, provider, attempts, transcript, `asr_status`/`asr_cost_usd`/`asr_attempt_cost_usd`, score, selected), cost breakdown TTS/ASR/text, `errors`, `selected_take` + `selected_mode` + `selected_reason`, `intro` (enabled/text/audio/cost), `final` (wav/mp3/preset/take_index/music/duration_s/lufs/true_peak_db)
 - `cost_log.jsonl` — mọi Attempt TTS/ASR/text (kể cả fail/cache), append qua Job store
 
 Manifest được ghi atomic (temp file + `os.replace`) và có lock theo Job, nên worker/API/CLI không ghi đè nhau. Cache PCM nằm ở `cache/` — rerun cùng `run_nonce` không gọi lại provider.
@@ -116,6 +129,7 @@ pytest
 python -m pipeline.preview poem.txt
 python -m pipeline.render poem.txt --takes 3 --fake
 python -m pipeline.intro suggest poem.txt --fake
+python -m pipeline.mix jobs/job-<id> --preset san_khau_kho
 ```
 
 ## Tài liệu
