@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import secrets
 import sys
 from dataclasses import asdict
@@ -16,10 +15,18 @@ from . import fakes, tts  # noqa: F401  (đăng ký provider "fake", "gemini")
 from .audio import pcm_to_wav_bytes
 from .cache import TTSCache, take_id
 from .config import Config
+from .jobstore import (
+    JobStore,
+    cost_breakdown,
+    new_manifest,
+    record_error,
+    stage_finished,
+    stage_running,
+)
 from .normalize import normalize
 from .provider import TTSProvider, make_tts
 from .tts import ProviderHTTPError
-from .types import TakeRecord
+from .types import CostLogEntry, TakeRecord, make_cost_log_entry
 
 
 def provider_error_message(exc: ProviderHTTPError) -> str:
@@ -64,35 +71,24 @@ def _tts_attempt_entries(
     voice: str,
     take_index: int,
     take_id: str,
-) -> list[dict]:
-    entries = []
-    for attempt in attempts:
-        cost = attempt.cost
-        entries.append(
-            {
-                "stage": "tts",
-                "provider": provider_name,
-                "model": model,
-                "voice": voice,
-                "take_index": take_index,
-                "take_id": take_id,
-                "cached": False,
-                "attempt": attempt.attempt,
-                "status": attempt.status,
-                "request_id": attempt.request_id,
-                "cost_usd": cost.usd if cost else 0.0,
-                "cost_source": cost.source if cost else "",
-                "error": attempt.error,
-                "usage": attempt.usage,
-            }
+) -> list[CostLogEntry]:
+    return [
+        make_cost_log_entry(
+            stage="tts",
+            provider=provider_name,
+            model=model,
+            voice=voice,
+            take_index=take_index,
+            take_id=take_id,
+            attempt=attempt.attempt,
+            status=attempt.status,
+            request_id=attempt.request_id,
+            cost=attempt.cost,
+            error=attempt.error,
+            usage=attempt.usage,
         )
-    return entries
-
-
-def _write_cost_log(job_dir: Path, cost_log: list[dict]) -> None:
-    with (job_dir / "cost_log.jsonl").open("a", encoding="utf-8") as log:
-        for entry in cost_log:
-            log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        for attempt in attempts
+    ]
 
 
 async def render_takes(
@@ -107,7 +103,7 @@ async def render_takes(
     run_nonce: str,
     provider_name: str,
     model: str,
-    cost_log: list[dict] | None = None,
+    cost_log: list[CostLogEntry] | None = None,
 ) -> list[TakeRecord]:
     sem = asyncio.Semaphore(max(1, concurrency))
 
@@ -126,22 +122,18 @@ async def render_takes(
                 if cached is not None:
                     if cost_log is not None:
                         cost_log.append(
-                            {
-                                "stage": "tts",
-                                "provider": provider_name,
-                                "model": model,
-                                "voice": voice,
-                                "take_index": index,
-                                "take_id": tid,
-                                "cached": True,
-                                "attempt": -1,
-                                "status": 0,
-                                "request_id": cached.request_id,
-                                "cost_usd": 0.0,
-                                "cost_source": "",
-                                "error": "",
-                                "usage": {},
-                            }
+                            make_cost_log_entry(
+                                stage="tts",
+                                provider=provider_name,
+                                model=model,
+                                voice=voice,
+                                take_index=index,
+                                take_id=tid,
+                                cached=True,
+                                attempt=-1,
+                                status=0,
+                                request_id=cached.request_id,
+                            )
                         )
                     return TakeRecord(index, tid, cached, cached=True)
             try:
@@ -153,22 +145,17 @@ async def render_takes(
                         cost_log.extend(_tts_attempt_entries(attempts, **common))
                     else:
                         cost_log.append(
-                            {
-                                "stage": "tts",
-                                "provider": provider_name,
-                                "model": model,
-                                "voice": voice,
-                                "take_index": index,
-                                "take_id": tid,
-                                "cached": False,
-                                "attempt": 0,
-                                "status": 0,
-                                "request_id": "",
-                                "cost_usd": 0.0,
-                                "cost_source": "",
-                                "error": str(exc),
-                                "usage": {},
-                            }
+                            make_cost_log_entry(
+                                stage="tts",
+                                provider=provider_name,
+                                model=model,
+                                voice=voice,
+                                take_index=index,
+                                take_id=tid,
+                                attempt=0,
+                                status=0,
+                                error=str(exc),
+                            )
                         )
                 raise
             if cache is not None:
@@ -178,22 +165,18 @@ async def render_takes(
                     cost_log.extend(_tts_attempt_entries(result.attempts, **common))
                 else:
                     cost_log.append(
-                        {
-                            "stage": "tts",
-                            "provider": provider_name,
-                            "model": model,
-                            "voice": voice,
-                            "take_index": index,
-                            "take_id": tid,
-                            "cached": False,
-                            "attempt": 0,
-                            "status": 200,
-                            "request_id": result.request_id,
-                            "cost_usd": result.cost.usd,
-                            "cost_source": result.cost.source,
-                            "error": "",
-                            "usage": {},
-                        }
+                        make_cost_log_entry(
+                            stage="tts",
+                            provider=provider_name,
+                            model=model,
+                            voice=voice,
+                            take_index=index,
+                            take_id=tid,
+                            attempt=0,
+                            status=200,
+                            request_id=result.request_id,
+                            cost=result.cost,
+                        )
                     )
             return TakeRecord(index, tid, result, cached=False)
 
@@ -222,17 +205,62 @@ async def run_job(
     model: str = "gemini-3.8-flash-tts",
     concurrency: int = 2,
 ):
-    norm = normalize(poem_text, title=title, author=author, capabilities=provider.capabilities)
-    run_nonce = run_nonce or secrets.token_hex(8)
     job_dir = Path(job_dir)
-    job_dir.mkdir(parents=True, exist_ok=True)
-    (job_dir / "speech_text.txt").write_text(norm.speech_text, encoding="utf-8")
-    (job_dir / "pause_plan.json").write_text(
-        json.dumps([asdict(p) for p in norm.pause_plan], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    store = JobStore(job_dir)
+    run_nonce = run_nonce or secrets.token_hex(8)
 
-    cost_log: list[dict] = []
+    # Rerun cùng job_dir giữ created_at nhưng reset manifest của lần render mới.
+    existing = store.read() if store.exists else None
+    manifest = new_manifest(
+        job_dir.name,
+        title=title,
+        author=author,
+        created_at=existing["created_at"] if existing else None,
+        provider=provider_name,
+        model=model,
+        voice=voice,
+        style=style,
+        run_nonce=run_nonce,
+        warnings=[],
+    )
+    manifest["state"] = "running"
+    stage_running(manifest, "normalize")
+    store.write(manifest)
+
+    try:
+        norm = normalize(
+            poem_text, title=title, author=author, capabilities=provider.capabilities
+        )
+    except Exception as exc:
+        def fail_normalize(current: dict) -> dict:
+            stage_finished(current, "normalize", error=str(exc))
+            current["state"] = "failed"
+            record_error(current, "normalize", exc)
+            return current
+
+        store.update(fail_normalize)
+        raise
+
+    store.write_text("speech_text.txt", norm.speech_text)
+    store.write_json("pause_plan.json", [asdict(p) for p in norm.pause_plan])
+
+    def finish_normalize(current: dict) -> dict:
+        current.update(
+            {
+                "meter": norm.meter,
+                "syllable_counts": norm.syllable_counts,
+                "speech_text": norm.speech_text,
+                "warnings": norm.warnings,
+            }
+        )
+        stage_finished(current, "normalize")
+        stage_running(current, "takes")
+        current["state"] = "running"
+        return current
+
+    store.update(finish_normalize)
+
+    cost_log: list[CostLogEntry] = []
     try:
         records = await render_takes(
             provider,
@@ -247,12 +275,20 @@ async def run_job(
             model=model,
             cost_log=cost_log,
         )
-    except Exception:
+    except Exception as exc:
         # Attempt fail vẫn phải nằm trong cost log (spec §Cost meter).
-        _write_cost_log(job_dir, cost_log)
+        store.append_cost_log(cost_log)
+
+        def fail_takes(current: dict) -> dict:
+            stage_finished(current, "takes", error=str(exc))
+            current["state"] = "failed"
+            record_error(current, "takes", exc)
+            return current
+
+        store.update(fail_takes)
         raise
 
-    _write_cost_log(job_dir, cost_log)
+    store.append_cost_log(cost_log)
 
     takes_meta = []
     for record in records:
@@ -283,39 +319,45 @@ async def run_job(
             {
                 "index": record.index,
                 "take_id": record.take_id,
+                "audio": f"take{record.index + 1}.wav",
                 "cached": record.cached,
                 "duration_s": record.result.duration_s,
+                "provider": {
+                    "name": provider_name,
+                    "model": model,
+                    "voice": voice,
+                    "style": style,
+                    "request_id": record.result.request_id,
+                    "cached": record.cached,
+                },
                 "cost_usd": billed,
                 "attempt_cost_usd": attempt_cost,
                 "original_cost_usd": record.result.cost.usd,
                 "cost_source": record.result.cost.source,
                 "request_id": record.result.request_id,
                 "attempts": [asdict(attempt) for attempt in record.result.attempts],
+                "transcript": None,
+                "score": None,
+                "selected": False,
             }
         )
 
     total_cost = sum(take["cost_usd"] for take in takes_meta)
     attempt_cost = sum(take["attempt_cost_usd"] for take in takes_meta)
+    cost = cost_breakdown(tts=total_cost, attempt_tts=attempt_cost)
 
-    manifest = {
-        "title": title,
-        "author": author,
-        "provider": provider_name,
-        "model": model,
-        "voice": voice,
-        "style": style,
-        "meter": norm.meter,
-        "syllable_counts": norm.syllable_counts,
-        "speech_text": norm.speech_text,
-        "takes": takes_meta,
-        "cost_usd": total_cost,
-        "attempt_cost_usd": attempt_cost,
-        "run_nonce": run_nonce,
-        "warnings": norm.warnings,
-    }
-    (job_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    def finish_takes(current: dict) -> dict:
+        current["takes"] = takes_meta
+        current["cost"] = cost
+        current["cost_usd"] = total_cost
+        current["attempt_cost_usd"] = attempt_cost
+        # Render-only Job: stage takes xong thì phần render đã done; score/mix
+        # vẫn pending để các stage sau cập nhật tiếp trên cùng manifest.
+        current["state"] = "done"
+        stage_finished(current, "takes")
+        return current
+
+    manifest = store.update(finish_takes)
     return manifest, norm
 
 

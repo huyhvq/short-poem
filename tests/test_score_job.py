@@ -4,11 +4,13 @@ import numpy as np
 import pytest
 
 from pipeline.audio import pcm_to_wav_bytes
-from pipeline.fakes import FakeASRProvider
+from pipeline.fakes import FakeASRProvider, FakeTTSProvider
+from pipeline.render import run_job
 from pipeline.score import load_thresholds
 from pipeline.score_job import score_job
 
 SR = 24000
+POEM = "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là ghét nhau"
 SPEECH = (
     "Trăm năm trong cõi người TA <short pause> "
     "Chữ tài chữ mệnh khéo là ghét NHAU."
@@ -72,6 +74,60 @@ async def test_score_job_writes_scores_and_selected(tmp_path):
     assert manifest["selected_take"] == 0
     assert len(manifest["scores"]) == 1
 
+    assert manifest["schema_version"] == 2
+    assert manifest["selected_mode"] == "auto"
+    assert manifest["stages"]["score"]["status"] == "done"
+    take = manifest["takes"][0]
+    assert take["score"]["take_index"] == 0
+    assert take["transcript"]["text"] == TRANSCRIPT
+    assert take["transcript"]["cost"]["usd"] == pytest.approx(0.001)
+    assert take["selected"] is True
+    assert manifest["cost"]["asr"] == pytest.approx(0.001)
+    assert manifest["cost"]["tts"] == 0.0
+    assert manifest["cost"]["total"] == pytest.approx(0.001)
+    assert manifest["cost_usd"] == pytest.approx(0.001)
+
+
+async def test_score_job_preserves_render_fields(tmp_path):
+    job = tmp_path / "job"
+    rendered, _ = await run_job(
+        POEM,
+        provider=FakeTTSProvider(duration_s=1.0, cost_usd=0.002),
+        voice="fake-voice",
+        style="slow",
+        takes=2,
+        job_dir=job,
+        run_nonce="n",
+        provider_name="fake",
+        model="fake-model",
+    )
+    render_take = rendered["takes"][0]
+
+    await score_job(
+        job,
+        asr_provider=FakeASRProvider(transcript=TRANSCRIPT),
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+
+    saved = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    take = saved["takes"][0]
+    assert take["take_id"] == render_take["take_id"]
+    assert take["audio"] == "take1.wav"
+    assert take["provider"] == render_take["provider"]
+    assert take["duration_s"] == pytest.approx(render_take["duration_s"])
+    assert take["attempts"] == render_take["attempts"]
+    assert take["cost_usd"] == pytest.approx(render_take["cost_usd"])
+    assert take["score"] is not None
+    assert take["transcript"]["text"] == TRANSCRIPT
+    assert saved["cost"]["tts"] == pytest.approx(rendered["cost"]["tts"])
+    assert saved["cost"]["asr"] > 0
+    assert saved["cost"]["total"] == pytest.approx(
+        saved["cost"]["tts"] + saved["cost"]["asr"]
+    )
+    assert saved["state"] == "done"
+
 
 async def test_score_job_reuses_transcript(tmp_path):
     job = _make_job(tmp_path)
@@ -88,7 +144,12 @@ async def test_score_job_reuses_transcript(tmp_path):
     payload, _ = await score_job(job, **kwargs)
     assert len(asr.calls) == 1  # đọc transcript đã lưu, không gọi ASR lại
     assert payload["asr_cost_usd"] == 0.0
+    assert payload["asr_total_cost_usd"] == pytest.approx(0.001)
     assert (job / "asr" / "take1.json").exists()
+
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cost"]["asr"] == pytest.approx(0.001)
+    assert manifest["asr_cost_usd"] == pytest.approx(0.001)
 
 
 async def test_score_job_cost_log_records_asr_attempts(tmp_path):
@@ -135,6 +196,27 @@ async def test_score_job_cost_log_records_failed_asr_attempt(tmp_path):
     assert entries[0]["error"] == "asr down"
 
 
+async def test_score_failure_marks_stage_failed_and_keeps_takes(tmp_path):
+    job = _make_job(tmp_path)
+    (job / "pause_plan.json").unlink()
+
+    with pytest.raises(FileNotFoundError):
+        await score_job(
+            job,
+            asr_provider=FakeASRProvider(transcript=TRANSCRIPT),
+            voice_entry={"f0_band": [150, 260]},
+            thresholds=load_thresholds(),
+            compute_lufs=False,
+        )
+
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["state"] == "partial"
+    assert manifest["stages"]["score"]["status"] == "failed"
+    assert "pause_plan.json" in manifest["stages"]["score"]["error"]
+    assert manifest["takes"]
+    assert any(error["stage"] == "score" for error in manifest["errors"])
+
+
 async def test_score_job_unscored_when_asr_fails(tmp_path):
     job = _make_job(tmp_path)
     asr = FakeASRProvider(fail_on={1: RuntimeError("asr down")})
@@ -148,3 +230,7 @@ async def test_score_job_unscored_when_asr_fails(tmp_path):
 
     assert scores[0].unscored is True
     assert payload["selected_take"] is None
+    assert payload["selected_mode"] == "best_effort"
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["selected_mode"] == "best_effort"
+    assert manifest["takes"][0]["score"]["unscored"] is True

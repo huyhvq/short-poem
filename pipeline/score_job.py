@@ -16,10 +16,25 @@ from pathlib import Path
 from . import asr  # noqa: F401  (đăng ký provider "gemini")
 from .audio import wav_bytes_to_pcm, wav_duration_s
 from .config import REPO_ROOT, Config
+from .jobstore import (
+    JobStore,
+    cost_breakdown,
+    make_error_entry,
+    record_error,
+    stage_finished,
+    stage_running,
+)
 from .loudness import measure_lufs
 from .provider import make_asr
 from .score import ScoreContext, auto_pick, load_thresholds, score_take
-from .types import AudioResult, Cost, PauseEvent, TranscriptResult
+from .types import (
+    AudioResult,
+    Cost,
+    CostLogEntry,
+    PauseEvent,
+    TranscriptResult,
+    make_cost_log_entry,
+)
 
 
 async def score_job(
@@ -32,8 +47,72 @@ async def score_job(
     force_asr: bool = False,
 ):
     job_dir = Path(job_dir)
-    manifest = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
-    speech_text = (job_dir / "speech_text.txt").read_text(encoding="utf-8")
+    store = JobStore(job_dir)
+
+    def begin_score(current: dict) -> dict:
+        stage_running(current, "score")
+        current["state"] = "running"
+        return current
+
+    manifest = store.update(begin_score)
+    cost_log: list[CostLogEntry] = []
+    try:
+        return await _score_job_impl(
+            job_dir,
+            manifest,
+            store,
+            asr_provider=asr_provider,
+            voice_entry=voice_entry,
+            thresholds=thresholds,
+            compute_lufs=compute_lufs,
+            force_asr=force_asr,
+            cost_log=cost_log,
+        )
+    except Exception as exc:
+        # Cost của attempt đã xảy ra trước lỗi vẫn phải vào cost log.
+        store.append_cost_log(cost_log)
+        cost_log.clear()
+
+        def fail_score(current: dict) -> dict:
+            stage_finished(current, "score", error=str(exc))
+            record_error(current, "score", exc)
+            current["state"] = _state_from_failed_stages(current)
+            return current
+
+        store.update(fail_score)
+        raise
+
+
+def _state_from_failed_stages(manifest: dict) -> str:
+    failed = {
+        name
+        for name, stage in manifest.get("stages", {}).items()
+        if stage.get("status") == "failed"
+    }
+    if not failed:
+        return "done"
+    if "intro" in failed or not manifest.get("takes"):
+        return "failed"
+    return "partial"
+
+
+async def _score_job_impl(
+    job_dir: Path,
+    manifest: dict,
+    store: JobStore,
+    *,
+    asr_provider,
+    voice_entry: dict,
+    thresholds: dict,
+    compute_lufs: bool,
+    force_asr: bool,
+    cost_log: list[CostLogEntry],
+):
+    speech_path = job_dir / "speech_text.txt"
+    if speech_path.exists():
+        speech_text = speech_path.read_text(encoding="utf-8")
+    else:
+        speech_text = manifest.get("speech_text") or ""
     plan_raw = json.loads((job_dir / "pause_plan.json").read_text(encoding="utf-8"))
     context = ScoreContext(
         speech_text=speech_text,
@@ -44,12 +123,15 @@ async def score_job(
     asr_dir.mkdir(parents=True, exist_ok=True)
 
     scores = []
+    take_updates: dict[int, dict] = {}
+    errors: list[dict] = []
     asr_cost_by_take: dict[int, float] = {}
+    asr_billed_by_take: dict[int, float] = {}
     asr_attempt_cost_by_take: dict[int, float] = {}
-    cost_log: list[dict] = []
     for take in manifest.get("takes", []):
         index = take["index"]
-        wav_path = job_dir / f"take{index + 1}.wav"
+        audio_rel = take.get("audio") or f"take{index + 1}.wav"
+        wav_path = job_dir / audio_rel
         if not wav_path.exists():
             continue
         pcm, sample_rate, channels, sampwidth = wav_bytes_to_pcm(wav_path.read_bytes())
@@ -79,19 +161,13 @@ async def score_job(
                 asr_error = str(exc)
                 attempts = list(getattr(exc, "attempts", []))
             if transcript is not None:
-                asr_path.write_text(
-                    json.dumps(
-                        {
-                            "text": transcript.text,
-                            "words": transcript.words,
-                            "cost": asdict(transcript.cost) if transcript.cost else None,
-                            "request_id": transcript.request_id,
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
+                stored_transcript = {
+                    "text": transcript.text,
+                    "words": transcript.words,
+                    "cost": asdict(transcript.cost) if transcript.cost else None,
+                    "request_id": transcript.request_id,
+                }
+                store.write_json(f"asr/take{index + 1}.json", stored_transcript)
                 attempts = transcript.attempts
 
         if reused or transcript is None:
@@ -103,55 +179,49 @@ async def score_job(
         )
         if not attempts and not reused:
             attempt_cost = billed
-        asr_cost_by_take[index] = billed
+        # cost.asr phản ánh chi phí thực gắn với Take (kể cả transcript đã reuse);
+        # asr_billed_by_take chỉ là chi phí phát sinh trong lần chấm này.
+        attributed = transcript.cost.usd if transcript is not None and transcript.cost else 0.0
+        asr_cost_by_take[index] = attributed
+        asr_billed_by_take[index] = billed
         asr_attempt_cost_by_take[index] = attempt_cost
 
         if reused:
             cost_log.append(
-                {
-                    "stage": "asr",
-                    "take_index": index,
-                    "reused": True,
-                    "attempt": -1,
-                    "status": 0,
-                    "request_id": transcript.request_id if transcript is not None else "",
-                    "cost_usd": 0.0,
-                    "cost_source": "",
-                    "error": "",
-                    "usage": {},
-                }
+                make_cost_log_entry(
+                    stage="asr",
+                    take_index=index,
+                    reused=True,
+                    attempt=-1,
+                    status=0,
+                    request_id=transcript.request_id if transcript is not None else "",
+                )
             )
         elif attempts:
             for attempt in attempts:
-                cost = attempt.cost
                 cost_log.append(
-                    {
-                        "stage": "asr",
-                        "take_index": index,
-                        "reused": False,
-                        "attempt": attempt.attempt,
-                        "status": attempt.status,
-                        "request_id": attempt.request_id,
-                        "cost_usd": cost.usd if cost else 0.0,
-                        "cost_source": cost.source if cost else "",
-                        "error": attempt.error,
-                        "usage": attempt.usage,
-                    }
+                    make_cost_log_entry(
+                        stage="asr",
+                        take_index=index,
+                        attempt=attempt.attempt,
+                        status=attempt.status,
+                        request_id=attempt.request_id,
+                        cost=attempt.cost,
+                        error=attempt.error,
+                        usage=attempt.usage,
+                    )
                 )
         else:
             cost_log.append(
-                {
-                    "stage": "asr",
-                    "take_index": index,
-                    "reused": False,
-                    "attempt": 0,
-                    "status": 200 if transcript is not None else 0,
-                    "request_id": transcript.request_id if transcript is not None else "",
-                    "cost_usd": attempt_cost,
-                    "cost_source": "",
-                    "error": asr_error,
-                    "usage": {},
-                }
+                make_cost_log_entry(
+                    stage="asr",
+                    take_index=index,
+                    attempt=0,
+                    status=200 if transcript is not None else 0,
+                    request_id=transcript.request_id if transcript is not None else "",
+                    cost_usd=attempt_cost,
+                    error=asr_error,
+                )
             )
 
         audio = AudioResult(
@@ -164,43 +234,101 @@ async def score_job(
             cost=Cost(usd=0.0, source="n/a"),
         )
         lufs = measure_lufs(pcm, sample_rate, channels, sampwidth) if compute_lufs else None
-        scores.append(
-            score_take(
-                take_index=index,
-                audio=audio,
-                transcript=transcript,
-                context=context,
-                voice_entry=voice_entry,
-                thresholds=thresholds,
-                lufs=lufs,
-            )
+        score = score_take(
+            take_index=index,
+            audio=audio,
+            transcript=transcript,
+            context=context,
+            voice_entry=voice_entry,
+            thresholds=thresholds,
+            lufs=lufs,
         )
+        scores.append(score)
+
+        if transcript is not None:
+            transcript_payload = {
+                "text": transcript.text,
+                "words": transcript.words,
+                "cost": asdict(transcript.cost) if transcript.cost else None,
+                "request_id": transcript.request_id,
+                "attempts": [asdict(attempt) for attempt in transcript.attempts],
+                "reused": reused,
+            }
+        else:
+            transcript_payload = None
+            errors.append(
+                make_error_entry(
+                    "score",
+                    asr_error or "ASR lỗi",
+                    error_type="ASR",
+                    take_index=index,
+                )
+            )
+
+        take_updates[index] = {
+            "transcript": transcript_payload,
+            "score": asdict(score),
+        }
 
     selected = auto_pick(scores)
+    selected_mode = "auto" if selected is not None else ("best_effort" if scores else None)
+    total_asr = sum(asr_cost_by_take.values())
+    run_asr = sum(asr_billed_by_take.values())
+    attempt_asr = sum(asr_attempt_cost_by_take.values())
+
     payload = {
         "scores": [asdict(score) for score in scores],
         "selected_take": selected,
-        "asr_cost_usd": sum(asr_cost_by_take.values()),
-        "asr_attempt_cost_usd": sum(asr_attempt_cost_by_take.values()),
+        "selected_mode": selected_mode,
+        "asr_cost_usd": run_asr,
+        "asr_total_cost_usd": total_asr,
+        "asr_attempt_cost_usd": attempt_asr,
         "asr_cost_by_take": asr_cost_by_take,
         "asr_attempt_cost_by_take": asr_attempt_cost_by_take,
     }
-    with (job_dir / "cost_log.jsonl").open("a", encoding="utf-8") as log:
-        for entry in cost_log:
-            log.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    (job_dir / "scores.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    store.append_cost_log(cost_log)
+    cost_log.clear()
+    store.write_json("scores.json", payload)
 
-    manifest["scores"] = payload["scores"]
-    manifest["selected_take"] = selected
-    manifest["asr_cost_usd"] = payload["asr_cost_usd"]
-    manifest["asr_attempt_cost_usd"] = payload["asr_attempt_cost_usd"]
-    manifest["asr_cost_by_take"] = asr_cost_by_take
-    manifest["asr_attempt_cost_by_take"] = asr_attempt_cost_by_take
-    (job_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    def finish_score(current: dict) -> dict:
+        for take in current.get("takes", []):
+            update = take_updates.get(take["index"])
+            if update:
+                take.update(update)
+            take["selected"] = selected is not None and take["index"] == selected
+
+        current["scores"] = payload["scores"]
+        current["selected_take"] = selected
+        current["selected_mode"] = selected_mode
+        current["asr_cost_usd"] = total_asr
+        current["asr_attempt_cost_usd"] = attempt_asr
+        current["asr_cost_by_take"] = asr_cost_by_take
+        current["asr_attempt_cost_by_take"] = asr_attempt_cost_by_take
+
+        cost = current.setdefault("cost", {})
+        current["cost"] = cost_breakdown(
+            tts=float(cost.get("tts") or 0.0),
+            asr=total_asr,
+            text=float(cost.get("text") or 0.0),
+            attempt_tts=float(cost.get("attempt_tts") or 0.0),
+            attempt_asr=attempt_asr,
+            attempt_text=float(cost.get("attempt_text") or 0.0),
+        )
+        current["cost_usd"] = current["cost"]["cost_usd"]
+        current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
+
+        current["errors"] = [
+            error
+            for error in current.get("errors", [])
+            if error.get("stage") != "score"
+        ]
+        current["errors"].extend(errors)
+
+        stage_finished(current, "score")
+        current["state"] = _state_from_failed_stages(current)
+        return current
+
+    store.update(finish_score)
     return payload, scores
 
 

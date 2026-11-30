@@ -4,7 +4,7 @@ Thuật ngữ theo GLOSSARY.md: Take, Văn bản đọc, Pause plan, Provider, G
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
@@ -131,3 +131,70 @@ class TakeScore:
     notes: list[str] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     unscored: bool = False
+
+
+@dataclass
+class CostLogEntry:
+    """Một dòng trong `cost_log.jsonl` cho provider Attempt, cache hit hoặc ASR reuse.
+
+    Dùng chung cho render (TTS) và score_job (ASR) để không mỗi nơi tự dựng dict.
+    """
+
+    stage: str
+    attempt: int = 0
+    status: int = 0
+    request_id: str = ""
+    cost_usd: float = 0.0
+    cost_source: str = ""
+    error: str = ""
+    usage: dict[str, Any] = field(default_factory=dict)
+    provider: str = ""
+    model: str = ""
+    voice: str = ""
+    take_index: int | None = None
+    take_id: str = ""
+    cached: bool = False
+    reused: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def make_cost_log_entry(
+    stage: str,
+    *,
+    attempt: int = 0,
+    status: int = 0,
+    request_id: str = "",
+    cost: Cost | None = None,
+    cost_usd: float | None = None,
+    error: str = "",
+    usage: dict[str, Any] | None = None,
+    provider: str = "",
+    model: str = "",
+    voice: str = "",
+    take_index: int | None = None,
+    take_id: str = "",
+    cached: bool = False,
+    reused: bool = False,
+) -> CostLogEntry:
+    """Factory chung: cost lấy từ `Cost` nếu có, hoặc `cost_usd` tường minh."""
+    if cost_usd is None:
+        cost_usd = cost.usd if cost is not None else 0.0
+    return CostLogEntry(
+        stage=stage,
+        attempt=attempt,
+        status=status,
+        request_id=request_id,
+        cost_usd=cost_usd,
+        cost_source=cost.source if cost is not None else "",
+        error=error,
+        usage=dict(usage or {}),
+        provider=provider,
+        model=model,
+        voice=voice,
+        take_index=take_index,
+        take_id=take_id,
+        cached=cached,
+        reused=reused,
+    )

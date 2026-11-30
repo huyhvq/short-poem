@@ -37,9 +37,10 @@ Trong `jobs/job-<id>/`:
 - `speech_text.txt` — **Văn bản đọc** (đã chèn pause tag + Nhấn HOA)
 - `pause_plan.json` — **Pause plan**
 - `take1.wav`, `take2.wav`, … — từng **Take** (24 kHz mono)
-- `manifest.json` — meter, take ids, cost (`source: "estimated-from-usage"`), warnings
+- `manifest.json` — manifest v2: `job_id`, `state`, `stages`, từng Take (audio, provider, attempts, transcript, score, selected), cost breakdown TTS/ASR/text, `errors`, `selected_take` + `selected_mode`, `intro`, `final`
+- `cost_log.jsonl` — mọi Attempt TTS/ASR (kể cả fail/cache), append qua Job store
 
-Cache PCM nằm ở `cache/` — rerun cùng `run_nonce` không gọi lại provider.
+Manifest được ghi atomic (temp file + `os.replace`) và có lock theo Job, nên worker/API/CLI không ghi đè nhau. Cache PCM nằm ở `cache/` — rerun cùng `run_nonce` không gọi lại provider.
 
 ### Chấm điểm M2 (ASR + Score)
 
@@ -48,7 +49,17 @@ dc pipeline.score_job jobs/job-<id>              # ASR thật + ffmpeg LUFS
 dc pipeline.score_job jobs/job-<id> --fake-asr   # thử không gọi mạng
 ```
 
-Ghi `scores.json` và cập nhật `manifest.json` (`scores`, `selected_take`, `asr_cost_usd`). Ngưỡng/trọng số ở `presets/score.yaml`. Fixture calibration: `fixtures/luc_bat.txt`, `fixtures/that_ngon.txt`, `fixtures/tu_do.txt`.
+Ghi `scores.json` và cập nhật `manifest.json` qua Job store: `takes[].transcript`, `takes[].score`, `takes[].selected`, `selected_take`/`selected_mode`, `cost.asr`; các field của render được giữ nguyên. Ngưỡng/trọng số ở `presets/score.yaml`. Fixture calibration: `fixtures/luc_bat.txt`, `fixtures/that_ngon.txt`, `fixtures/tu_do.txt`.
+
+### Danh sách render gần đây
+
+```sh
+dc pipeline.recent                 # bảng job_id, state, cost, created_at, title
+dc pipeline.recent --limit 10      # giới hạn số job
+dc pipeline.recent --json          # cho script/API
+```
+
+Đọc `jobs/*/manifest.json`, sắp xếp theo `created_at` mới nhất. Manifest cũ/thiếu field được chuẩn hoá an toàn; manifest hỏng hiện một dòng `invalid` kèm lỗi rõ.
 
 ### wslc (tuỳ chọn trên WSL)
 

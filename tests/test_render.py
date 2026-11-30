@@ -54,6 +54,37 @@ async def test_run_job_with_fake_provider(tmp_path):
         assert (job_dir / f"take{i}.wav").exists()
     assert len(fake.calls) == 3
 
+    saved = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert saved["schema_version"] == 2
+    assert saved["job_id"] == "job1"
+    assert saved["created_at"] and saved["updated_at"]
+    assert saved["state"] == "done"
+    assert set(saved["stages"]) == {"normalize", "intro", "takes", "score", "mix"}
+    assert saved["stages"]["normalize"]["status"] == "done"
+    assert saved["stages"]["takes"]["status"] == "done"
+    assert saved["stages"]["intro"]["status"] == "skipped"
+    take = saved["takes"][0]
+    assert take["audio"] == "take1.wav"
+    assert take["duration_s"] == pytest.approx(2.0)
+    assert take["provider"]["name"] == "fake"
+    assert take["provider"]["model"] == "fake-model"
+    assert take["provider"]["voice"] == "fake-voice"
+    assert take["transcript"] is None
+    assert take["score"] is None
+    assert take["selected"] is False
+    assert saved["cost"]["tts"] == pytest.approx(0.003)
+    assert saved["cost"]["asr"] == 0.0
+    assert saved["cost"]["text"] == 0.0
+    assert saved["cost"]["total"] == pytest.approx(0.003)
+    assert saved["cost"]["cost_usd"] == pytest.approx(0.003)
+    assert saved["cost"]["attempt_cost_usd"] == pytest.approx(0.003)
+    assert saved["cost_log"] == "cost_log.jsonl"
+    assert saved["errors"] == []
+    assert saved["selected_take"] is None
+    assert saved["selected_mode"] is None
+    assert saved["intro"]["enabled"] is False
+    assert saved["final"] is None
+
 
 async def test_cache_hit_on_rerun(tmp_path):
     fake = FakeTTSProvider()
@@ -133,6 +164,13 @@ async def test_cost_log_records_failed_attempts(tmp_path):
     assert entries[0]["status"] == 429
     assert entries[0]["error"] == "quota"
     assert entries[0]["cost_usd"] == 0.0
+
+    manifest = json.loads((job_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["state"] == "failed"
+    assert manifest["stages"]["takes"]["status"] == "failed"
+    assert manifest["stages"]["takes"]["error"] == "quota"
+    assert any(error["stage"] == "takes" for error in manifest["errors"])
+    assert manifest["takes"] == []
 
 
 async def test_cost_log_keeps_other_attempts_when_one_fails(tmp_path):
