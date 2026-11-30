@@ -2,7 +2,7 @@
 
 Biến một bài thơ ngắn tiếng Việt (4–8 **Dòng**) thành audio đọc chậm, trầm, có **Dẫn thơ**, nhiều **Take**, chấm điểm và mix nhạc nền.
 
-> Trạng thái: **M1 done** — pipeline normalize → TTS Gemini direct → Take → manifest đã chạy thật. M2 (ASR + Score) đang triển khai; Mix/API/UI theo ticket trong `.scratch/short-poem/issues/`.
+> Trạng thái: **M1/M2 done** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick đã chạy thật; preview 0đ và **Dẫn thơ** (gợi ý/render/retry) đã có. Mix/Final, API, UI theo ticket còn lại trong `.scratch/short-poem/issues/`.
 
 ## Chạy bằng Docker
 
@@ -19,9 +19,13 @@ Chạy container dưới **UID/GID của bạn** để file output không bị r
 dc() { docker compose run --rm --user "$(id -u):$(id -g)" app "$@"; }
 
 dc pytest                                        # test, không gọi mạng
+dc pipeline.preview poem.txt                     # xem trước 0đ, không gọi provider
 dc pipeline.render poem.txt --takes 3 --fake     # thử luồng, không tốn tiền
 dc pipeline.audition --out audition              # audition giọng vi-VN
 dc pipeline.render poem.txt --takes 3 --voice <voice_id>   # render thật
+dc pipeline.intro suggest poem.txt --title "..." --author "..." --fake
+dc pipeline.intro render jobs/job-<id> --text "..." --fake
+dc pipeline.intro retry jobs/job-<id> --fake
 ```
 
 > PowerShell: thay `--user "$(id -u):$(id -g)"` bằng ID của bạn, hoặc bỏ qua và chấp nhận file do root sở hữu.
@@ -30,6 +34,31 @@ dc pipeline.render poem.txt --takes 3 --voice <voice_id>   # render thật
 
 `dc pipeline.audition --out audition` in bảng voice `vi-VN` (nữ / trầm / Narrator) kèm F0 median, lưu `audition/<voice_id>.wav` để bạn nghe, rồi chốt 1 `voice_id` + `f0_band` vào `presets/voices.yaml`.
 
+### Xem trước 0đ (preview)
+
+```sh
+dc pipeline.preview poem.txt
+dc pipeline.preview poem.txt --rhythm-preset ngat_dai
+dc pipeline.preview poem.txt --respell "ĐT=điện thoại" --emphasis 1:2 --emphasis 1:4
+dc pipeline.preview poem.txt --json
+```
+
+In **Văn bản gốc**, **Văn bản đọc**, **Pause plan**, **Thể thơ**, số **Tiếng** mỗi **Dòng**, thời lượng/cost ước tính và warnings (số/ngày không viết được thành chữ). Lệnh không tạo Provider, không cần `GEMINI_API_KEY`, không gọi mạng.
+
+**Preset nhịp** nằm ở `presets/rhythm.yaml` (`chuan`, `ngat_dai`); đổi preset làm đổi **Ngắt**/**Nghỉ dòng**/**Nghỉ khổ**, nên **Văn bản đọc** và **Pause plan** đổi theo. **Respell** chỉ sửa **Văn bản đọc**. **Nhấn** mặc định là **Tiếng** cuối **Dòng**; `--emphasis LINE:SYLLABLE` (1-based) thay thế **Nhấn** mặc định trên đúng **Dòng** đó. Provider thiếu angle tags/caps emphasis fail-fast ngay trong preview (thử bằng `--no-angle-tags` / `--no-caps-emphasis`).
+
+### Dẫn thơ
+
+```sh
+dc pipeline.intro suggest poem.txt --title "Truyện Kiều" --author "Nguyễn Du"   # chỉ text provider
+dc pipeline.intro render jobs/job-<id> --text-file intro.txt                   # đúng text đã sửa
+dc pipeline.intro retry jobs/job-<id>                                          # retry, không render lại Take
+```
+
+`pipeline.intro suggest` chỉ gọi **Provider** text (`gemini-3.5-flash-lite`), trả draft ≤35 từ / 1–3 câu và không gọi TTS. `render`/`retry` đọc **Dẫn thơ** đã sửa trong manifest (hoặc `--text`/`--text-file`), dùng đúng **Giọng** và **Style** của **Bài thơ**. Hàm ghép **Dẫn thơ → 0,9 giây im lặng → Bài thơ** (`join_intro_and_poem`) là seam cho Mix/Final ở ticket 07.
+
+**Dẫn thơ** lỗi → **Job** `failed` nhưng các **Take** vẫn được giữ; `pipeline.intro retry` render lại **Dẫn thơ** mà không gọi lại TTS cho **Take**. Tắt **Dẫn thơ** thì không có lời gọi text/TTS intro và **Job** không có điều kiện fail intro. Cost gợi ý ghi vào `cost.text`, cost TTS intro vào `cost.tts`, mọi **Attempt** vào `cost_log.jsonl`.
+
 ### Kết quả render
 
 Trong `jobs/job-<id>/`:
@@ -37,8 +66,9 @@ Trong `jobs/job-<id>/`:
 - `speech_text.txt` — **Văn bản đọc** (đã chèn pause tag + Nhấn HOA)
 - `pause_plan.json` — **Pause plan**
 - `take1.wav`, `take2.wav`, … — từng **Take** (24 kHz mono)
-- `manifest.json` — manifest v2: `job_id`, `state`, `stages`, từng Take (audio, provider, attempts, transcript, `asr_status`/`asr_cost_usd`/`asr_attempt_cost_usd`, score, selected), cost breakdown TTS/ASR/text, `errors`, `selected_take` + `selected_mode` + `selected_reason`, `intro`, `final`
-- `cost_log.jsonl` — mọi Attempt TTS/ASR (kể cả fail/cache), append qua Job store
+- `intro.wav` — **Dẫn thơ** (nếu bật), cùng **Giọng**/**Style** với **Bài thơ**
+- `manifest.json` — manifest v2: `job_id`, `state`, `stages`, từng Take (audio, provider, attempts, transcript, `asr_status`/`asr_cost_usd`/`asr_attempt_cost_usd`, score, selected), cost breakdown TTS/ASR/text, `errors`, `selected_take` + `selected_mode` + `selected_reason`, `intro` (enabled/text/audio/cost), `final`
+- `cost_log.jsonl` — mọi Attempt TTS/ASR/text (kể cả fail/cache), append qua Job store
 
 Manifest được ghi atomic (temp file + `os.replace`) và có lock theo Job, nên worker/API/CLI không ghi đè nhau. Cache PCM nằm ở `cache/` — rerun cùng `run_nonce` không gọi lại provider.
 
@@ -81,7 +111,9 @@ Cần Python 3.14 + ffmpeg/ffprobe hệ thống:
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 pytest
+python -m pipeline.preview poem.txt
 python -m pipeline.render poem.txt --takes 3 --fake
+python -m pipeline.intro suggest poem.txt --fake
 ```
 
 ## Tài liệu
