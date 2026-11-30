@@ -20,7 +20,7 @@ import numpy as np
 import yaml
 
 from .audio import pcm_to_wav_bytes, wav_bytes_to_pcm, wav_duration_s
-from .config import Config
+from .config import REPO_ROOT, Config
 from .intro import INTRO_GAP_S, join_intro_and_poem
 from .jobstore import (
     JobStore,
@@ -31,7 +31,6 @@ from .jobstore import (
 )
 from .loudness import LoudnessMeasurement, measure_ebur128
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MIX_PATH = REPO_ROOT / "presets" / "mix.yaml"
 
 
@@ -124,18 +123,32 @@ class MixPreset:
         export: ExportSettings,
     ) -> "MixPreset":
         where = repr(name)
+        if "music_db" not in data:
+            raise MixPresetError(f"Preset mix {where} thiếu `music_db`")
+        music_db = None if data["music_db"] is None else float(data["music_db"])
         voice_raw = _require(data, "voice_loudnorm", where)
         master_raw = _require(data, "master", where)
         duck_raw = _require(data, "ducking", where)
         reverb_raw = data.get("reverb")
+        reverb = None
+        if reverb_raw:
+            delays = tuple(float(d) for d in reverb_raw.get("delays_ms") or ())
+            decays = tuple(float(d) for d in reverb_raw.get("decays") or ())
+            if not delays or len(delays) != len(decays):
+                raise MixPresetError(
+                    f"Preset mix {where}: `reverb.delays_ms` và `decays` "
+                    "phải cùng độ dài và không rỗng"
+                )
+            reverb = ReverbSettings(
+                in_gain=_number(reverb_raw, "in_gain", where),
+                out_gain=_number(reverb_raw, "out_gain", where),
+                delays_ms=delays,
+                decays=decays,
+            )
         return cls(
             name=name,
             label=str(data.get("label") or name),
-            music_db=(
-                None
-                if data.get("music_db") is None
-                else float(_require(data, "music_db", where))
-            ),
+            music_db=music_db,
             highpass_hz=_number(data, "highpass_hz", where),
             voice_loudnorm=LoudnessTarget(
                 integrated_lufs=_number(voice_raw, "integrated_lufs", where),
@@ -150,16 +163,7 @@ class MixPreset:
                 attack_ms=_number(duck_raw, "attack_ms", where),
                 release_ms=_number(duck_raw, "release_ms", where),
             ),
-            reverb=(
-                None
-                if not reverb_raw
-                else ReverbSettings(
-                    in_gain=_number(reverb_raw, "in_gain", where),
-                    out_gain=_number(reverb_raw, "out_gain", where),
-                    delays_ms=tuple(float(d) for d in reverb_raw.get("delays_ms") or ()),
-                    decays=tuple(float(d) for d in reverb_raw.get("decays") or ()),
-                )
-            ),
+            reverb=reverb,
             master=LoudnessTarget(
                 integrated_lufs=_number(master_raw, "integrated_lufs", where),
                 true_peak_db=_number(master_raw, "true_peak_db", where),
@@ -213,7 +217,12 @@ def load_mix_book(path: Path | str | None = None) -> MixBook:
     }
     if not presets:
         raise MixPresetError(f"Preset mix rỗng: {p}")
-    selected = str(raw.get("selected") or next(iter(presets)))
+    selected = str(raw.get("selected") or "")
+    if selected not in presets:
+        raise MixPresetError(
+            f"Preset mix {p}: `selected` phải là một trong {sorted(presets)}, "
+            f"nhận {selected!r}"
+        )
     return MixBook(selected=selected, export=export, presets=presets)
 
 
@@ -518,6 +527,9 @@ def _render_final(
         final_pcm, final_rate, final_channels, final_sampwidth = wav_bytes_to_pcm(
             tmp_wav.read_bytes()
         )
+        final_duration = wav_duration_s(
+            final_pcm, final_rate, final_channels, final_sampwidth
+        )
         measurement: LoudnessMeasurement = measure_ebur128(
             final_pcm, final_rate, final_channels, final_sampwidth
         )
@@ -533,7 +545,8 @@ def _render_final(
         "preset": preset.name,
         "take_index": int(take_index),
         "music": str(music) if music is not None else None,
-        "duration_s": round(duration_s, 3),
+        # Reverb/limiter có thể nhả thêm đuôi sau `atrim`; báo độ dài file thật.
+        "duration_s": round(final_duration, 3),
         "sample_rate": export.sample_rate,
         "channels": export.channels,
         "lufs": measurement.integrated_lufs,
@@ -557,16 +570,6 @@ def mix_job(
     """
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
-    resolved = _resolve_preset(preset, preset_path)
-    executable = shutil.which(ffmpeg) or (ffmpeg if Path(ffmpeg).exists() else "")
-    if not executable:
-        raise MixError(
-            "thiếu ffmpeg/ffprobe (dependency hệ thống). Cài ffmpeg rồi chạy lại."
-        )
-
-    music: Path | None = None
-    if resolved.music_db is not None:
-        music = Path(music_path or Config.load().music_path)
 
     def begin(current: dict) -> dict:
         stage_running(current, "mix")
@@ -576,6 +579,19 @@ def mix_job(
     store.update(begin)
 
     try:
+        resolved = _resolve_preset(preset, preset_path)
+        executable = shutil.which(ffmpeg) or (
+            ffmpeg if Path(ffmpeg).exists() else ""
+        )
+        if not executable:
+            raise MixError(
+                "thiếu ffmpeg/ffprobe (dependency hệ thống). Cài ffmpeg rồi chạy lại."
+            )
+
+        music: Path | None = None
+        if resolved.music_db is not None:
+            music = Path(music_path or Config.load().music_path)
+
         manifest = store.read()
         take = _select_take(manifest, take_index)
         voice_pcm, rate, channels, sampwidth, duration = _load_voice(
@@ -602,6 +618,9 @@ def mix_job(
         def fail_mix(current: dict) -> dict:
             stage_finished(current, "mix", error=str(exc))
             record_error(current, "mix", exc)
+            # Không quảng cáo Final cũ như thể nó thuộc preset vừa remix lỗi;
+            # file cũ vẫn nằm trên đĩa cho tới lần mix thành công kế tiếp.
+            current["final"] = None
             current["state"] = infer_state(current)
             return current
 

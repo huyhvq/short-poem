@@ -73,6 +73,8 @@ dc pipeline.mix jobs/job-<id> --preset tho_am --music music/khac.m4a --take 1
 
 `presets/mix.yaml` có 4 **Preset mix**: `san_khau`, `tho_am`, `thien_tram`, `san_khau_kho`; mọi tham số DSP nằm trong YAML. Graph ffmpeg đúng thứ tự: highpass → loudnorm tạm → music volume/fade → `sidechaincompress` (music là main, voice là sidechain) → `amix normalize=0` → reverb `aecho` → master loudnorm −14 LUFS / −1 dBTP → limiter → fade out. Preset cần nhạc mà thiếu file → **Job** `partial` kèm đường dẫn mong đợi; **Take** vẫn giữ, sửa file rồi mix lại miễn phí (không gọi TTS). Final xuất `final.wav` 48 kHz stereo + `final.mp3` 320 kbps; `san_khau_kho` là bản khô để dựng video.
 
+Repo **không bundle nhạc**. Đặt file của bạn ở `music/default.m4a` (thư mục `music/` đã gitignore) hoặc set `MUSIC_PATH=/đường/dẫn/khac.m4a` trong `.env`; `--music` ghi đè cho một lần chạy. Preset `san_khau_kho` không đọc file nhạc.
+
 ### Kết quả render
 
 Trong `jobs/job-<id>/`:

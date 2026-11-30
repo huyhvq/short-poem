@@ -30,3 +30,13 @@
 Tests: `tests/test_mix.py` mới (16 test) — loader 4 preset, thứ tự graph, WAV 48 kHz stereo/MP3 320 kbps qua ffprobe, −14 LUFS ±1 + true peak ≤ −0,5 dBTP cho cả 4 preset trên tone 10 giây, fade out, ducking music dưới voice rồi trở lại, ghép intro 0,9 giây, chọn Take, thiếu nhạc giữ Take rồi remix, remix không gọi TTS, CLI. Toàn bộ suite: **192 passed**.
 
 Chưa làm (ticket sau): API `POST /api/jobs/{id}/select` + UI remix (08/09/11); reverb `afir` + IR là nâng cấp sau spec. Fade của `thien_tram` hạ còn 2,5 giây để tone ngắn vẫn đạt target trong tolerance.
+
+### 2026-11-30 — code review follow-up
+
+- **Loader không fallback im lặng**: thiếu `music_db` (kể cả typo) → `MixPresetError`; `selected` phải trỏ tới preset có thật; `reverb.delays_ms`/`decays` phải cùng độ dài, không rỗng. `music_db: null` vẫn là cách khai báo preset khô hợp lệ.
+- **Lỗi preset/ffmpeg cũng ghi vào stage `mix`**: `mix_job` bắt đầu stage trước khi resolve preset/kiểm ffmpeg, nên Job `partial` + lỗi `mix` thay vì manifest đứng yên.
+- **Failed remix không quảng cáo Final cũ**: `manifest.final = None` khi mix lỗi; `final.wav`/`final.mp3` cũ vẫn còn trên đĩa cho tới lần mix thành công kế tiếp.
+- **`final.duration_s` lấy từ file WAV thật**: `aecho` có thể nhả đuôi sau `atrim`, nên số cũ (duration voice trước reverb) lệch tới ~0,15 giây ở preset ướt.
+- README thêm hướng dẫn đặt nhạc (`music/default.m4a` hoặc `MUSIC_PATH`, repo không bundle nhạc).
+- `infer_state` dùng chung thay 3 bản sao state; `REPO_ROOT` lấy từ `config` thay khai báo lại.
+- Toàn bộ suite: **197 passed** (21 test `tests/test_mix.py`).

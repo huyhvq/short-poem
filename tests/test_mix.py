@@ -6,11 +6,15 @@ import subprocess
 
 import numpy as np
 import pytest
+import yaml
 
 from pipeline.audio import pcm_to_wav_bytes, wav_bytes_to_pcm, wav_duration_s
 from pipeline.jobstore import JobStore
 from pipeline.mix import (
+    DEFAULT_MIX_PATH,
     MixError,
+    MixPreset,
+    MixPresetError,
     build_filter_complex,
     load_mix_book,
     load_mix_preset,
@@ -103,6 +107,27 @@ def test_build_filter_complex_follows_spec_order_and_uses_preset_params():
     assert "atrim=0:10" in graph
     assert "afade=t=out:st=7.5:d=2.5" in graph
     assert graph.endswith("[final]")
+
+
+def test_loader_rejects_preset_missing_music_db():
+    book = load_mix_book()
+    data = yaml.safe_load(DEFAULT_MIX_PATH.read_text(encoding="utf-8"))["presets"][
+        "san_khau"
+    ]
+    del data["music_db"]
+
+    with pytest.raises(MixPresetError, match="music_db"):
+        MixPreset.from_dict("san_khau", data, export=book.export)
+
+
+def test_loader_rejects_unknown_selected(tmp_path):
+    raw = yaml.safe_load(DEFAULT_MIX_PATH.read_text(encoding="utf-8"))
+    raw["selected"] = "khong_co"
+    path = tmp_path / "mix.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(MixPresetError, match="selected"):
+        load_mix_book(path)
 
 
 def test_dry_preset_graph_skips_music_sidechain_and_reverb():
@@ -226,6 +251,13 @@ def test_final_hits_master_loudness_and_true_peak(tmp_path, preset_name):
     assert manifest["final"]["lufs"] == pytest.approx(-14.0, abs=1.0)
     assert manifest["final"]["true_peak_db"] is not None
     assert manifest["final"]["true_peak_db"] <= -0.5
+
+    pcm, rate, channels, sampwidth = wav_bytes_to_pcm(
+        (job_dir / "final.wav").read_bytes()
+    )
+    assert manifest["final"]["duration_s"] == pytest.approx(
+        wav_duration_s(pcm, rate, channels, sampwidth), abs=0.01
+    )
 
 
 @requires_ffmpeg
@@ -379,6 +411,53 @@ def test_mix_without_selected_take_fails_and_keeps_takes(tmp_path):
     assert manifest["state"] == "partial"
     assert manifest["stages"]["mix"]["status"] == "failed"
     assert len(manifest["takes"]) == 2
+
+
+@requires_ffmpeg
+def test_failed_remix_clears_stale_final_pointer(tmp_path):
+    job_dir = _job_with_take(tmp_path)
+    first = mix_job(job_dir, preset="san_khau_kho")
+    assert first["final"]["preset"] == "san_khau_kho"
+
+    with pytest.raises(MixError):
+        mix_job(job_dir, preset="san_khau", music_path=tmp_path / "missing.m4a")
+
+    manifest = JobStore(job_dir).read()
+    assert manifest["state"] == "partial"
+    assert manifest["final"] is None
+    assert manifest["takes"]
+    # File của lần mix trước không bị xoá, chỉ không còn được manifest quảng cáo.
+    assert (job_dir / "final.wav").exists()
+    assert (job_dir / "final.mp3").exists()
+
+
+@requires_ffmpeg
+def test_invalid_preset_is_recorded_on_mix_stage_and_keeps_takes(tmp_path):
+    job_dir = _job_with_take(tmp_path)
+
+    with pytest.raises(KeyError):
+        mix_job(job_dir, preset="khong_co")
+
+    manifest = JobStore(job_dir).read()
+    assert manifest["state"] == "partial"
+    assert manifest["stages"]["mix"]["status"] == "failed"
+    assert manifest["takes"]
+
+
+def test_missing_ffmpeg_is_recorded_on_mix_stage_and_keeps_takes(tmp_path):
+    job_dir = _job_with_take(tmp_path)
+
+    with pytest.raises(MixError, match="ffmpeg"):
+        mix_job(
+            job_dir,
+            preset="san_khau_kho",
+            ffmpeg="/definitely/not/ffmpeg",
+        )
+
+    manifest = JobStore(job_dir).read()
+    assert manifest["state"] == "partial"
+    assert manifest["stages"]["mix"]["status"] == "failed"
+    assert manifest["takes"]
 
 
 @requires_ffmpeg
