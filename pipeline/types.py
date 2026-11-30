@@ -95,6 +95,26 @@ class PauseEvent:
     target_seconds: float
 
 
+@dataclass(frozen=True)
+class EmphasisSpan:
+    """Một span **Nhấn** tường minh (ADR-0007).
+
+    Quy ước (giữ khớp `PauseEvent`):
+    - `line_index`: 0-based, đếm các **Dòng** không rỗng (dòng trống ngăn **Khổ** không tính).
+    - `syllable_positions`: 1-based, vị trí **Tiếng** trong **Dòng** (Tiếng đầu = 1).
+
+    Span thay thế mặc định "Tiếng cuối Dòng" trên đúng Dòng đó; các Dòng không có span
+    vẫn nhấn Tiếng cuối. Tuple rỗng nghĩa là bỏ Nhấn ở Dòng đó.
+    """
+
+    line_index: int
+    syllable_positions: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        # Cho phép truyền list/set qua API cho tiện, nhưng lưu bất biến.
+        object.__setattr__(self, "syllable_positions", tuple(int(p) for p in self.syllable_positions))
+
+
 @dataclass
 class LineInfo:
     original: str
@@ -112,6 +132,8 @@ class NormalizeResult:
     estimated_duration_s: float
     warnings: list[str] = field(default_factory=list)
     required_capabilities: tuple[str, ...] = ("angle_tags", "caps_emphasis")
+    original_text: str = ""
+    emphasis_spans: tuple[EmphasisSpan, ...] = ()
 
 
 @dataclass

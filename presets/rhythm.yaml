@@ -1,0 +1,40 @@
+# Preset nhịp — cấu hình Nhịp/Ngắt/Nghỉ dòng/Nghỉ khổ cho từng Thể thơ (GLOSSARY.md).
+#
+# `caesura` là vị trí Ngắt (1-based, sau Tiếng thứ N) theo Thể thơ và số Tiếng mỗi Dòng.
+# `pause_seconds` là độ dài mục tiêu cho Ngắt / Nghỉ dòng / Nghỉ khổ.
+#
+# Preset `chuan` giữ đúng hành vi cũ: lục bát 6 -> (2,4), 8 -> (4);
+# thất ngôn 7 -> (2,4); tự do không Ngắt; 0.15 / 0.35 / 0.7 giây.
+#
+# Với tự do, khóa "*" áp cho mọi Dòng; vị trí >= số Tiếng của Dòng bị bỏ qua.
+selected: chuan
+
+presets:
+  chuan:
+    label: "Chuẩn"
+    caesura:
+      luc_bat:
+        "6": [2, 4]
+        "8": [4]
+      that_ngon:
+        "7": [2, 4]
+      tu_do: {}
+    pause_seconds:
+      ngat: 0.15
+      nghi_dong: 0.35
+      nghi_kho: 0.7
+
+  ngat_dai:
+    label: "Ngắt dài — nhiều nhịp hơn, nghỉ lâu hơn"
+    caesura:
+      luc_bat:
+        "6": [2]
+        "8": [2, 4]
+      that_ngon:
+        "7": [3]
+      tu_do:
+        "*": [2]
+    pause_seconds:
+      ngat: 0.30
+      nghi_dong: 0.60
+      nghi_kho: 1.10
