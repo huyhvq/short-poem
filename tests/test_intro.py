@@ -1,0 +1,235 @@
+"""Dẫn thơ — prompt, suggest validation, render, ghép 0,9 giây, retry Job."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from pipeline.audio import wav_bytes_to_pcm
+from pipeline.fakes import FakeTextProvider, FakeTTSProvider
+from pipeline.intro import (
+    IntroJobError,
+    IntroSuggestionError,
+    build_intro_prompt,
+    join_intro_and_poem,
+    main,
+    normalize_intro_text,
+    pcm_duration_s,
+    render_intro,
+    retry_intro,
+    silence_bytes,
+    suggest_intro,
+    validate_intro,
+)
+from pipeline.jobstore import JobStore, stage_finished
+from pipeline.render import run_job
+
+POEM = "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là ghét nhau"
+
+
+def test_build_intro_prompt_contains_constraints_and_context():
+    prompt = build_intro_prompt(POEM, title="Truyện Kiều", author="Nguyễn Du")
+
+    assert "35" in prompt
+    assert "1–3 câu" in prompt
+    assert "tiểu sử" in prompt.lower()
+    assert "sáo rỗng" in prompt.lower()
+    assert "Truyện Kiều" in prompt
+    assert "Nguyễn Du" in prompt
+    assert "Trăm năm trong cõi người ta" in prompt
+
+
+def test_normalize_intro_text_collapses_whitespace_and_strips_quotes():
+    raw = "  “Câu một.\n\n  Câu hai. ”  "
+    assert normalize_intro_text(raw) == "Câu một. Câu hai."
+
+
+def test_normalize_intro_text_strips_wrapping_straight_quotes():
+    assert normalize_intro_text('"Một câu duy nhất."') == "Một câu duy nhất."
+
+
+def test_validate_intro_accepts_35_words_and_3_sentences():
+    text = " ".join(["từ"] * 32) + " cuối. Hai. Ba."
+    assert validate_intro(normalize_intro_text(text)) == normalize_intro_text(text)
+
+
+def test_validate_intro_rejects_too_many_words():
+    text = " ".join(["từ"] * 36) + "."
+    with pytest.raises(IntroSuggestionError) as exc_info:
+        validate_intro(text)
+    assert "35" in str(exc_info.value)
+
+
+def test_validate_intro_rejects_too_many_sentences():
+    text = "Một. Hai. Ba. Bốn."
+    with pytest.raises(IntroSuggestionError) as exc_info:
+        validate_intro(text)
+    assert "1–3 câu" in str(exc_info.value)
+
+
+def test_validate_intro_rejects_empty():
+    with pytest.raises(IntroSuggestionError):
+        validate_intro("   ")
+
+
+async def test_suggest_intro_calls_only_text_provider_and_normalizes():
+    text_provider = FakeTextProvider(text='  “Câu một.\nCâu hai.”  ')
+    tts = FakeTTSProvider()
+
+    result = await suggest_intro(
+        text_provider, POEM, title="Truyện Kiều", author="Nguyễn Du"
+    )
+
+    assert result.text == "Câu một. Câu hai."
+    assert len(text_provider.calls) == 1
+    assert "Truyện Kiều" in text_provider.calls[0]
+    assert tts.calls == []
+
+
+async def test_suggest_intro_rejects_model_that_breaks_constraints():
+    text_provider = FakeTextProvider(text=" ".join(["từ"] * 40) + ".")
+
+    with pytest.raises(IntroSuggestionError):
+        await suggest_intro(text_provider, POEM)
+
+
+async def test_render_intro_uses_edited_text_and_same_voice_style():
+    tts = FakeTTSProvider()
+
+    result = await render_intro(
+        tts, "Nội dung người dùng đã sửa.", voice="vi-voice", style="slow"
+    )
+
+    assert tts.calls == [("Nội dung người dùng đã sửa.", "vi-voice", "slow")]
+    assert result.duration_s == pytest.approx(2.0)
+
+
+def test_silence_bytes_is_exactly_point_nine_seconds():
+    gap = silence_bytes(0.9, sample_rate=24000, channels=1, sampwidth=2)
+    assert len(gap) == int(0.9 * 24000) * 2 == 43200
+    assert gap == b"\x00" * 43200
+
+
+def test_join_intro_and_poem_inserts_gap_and_preserves_both_parts():
+    intro_pcm = bytes([1, 2]) * 24000  # 1 giây
+    poem_pcm = bytes([3, 4]) * 12000  # 0.5 giây
+
+    joined = join_intro_and_poem(intro_pcm, poem_pcm, gap_s=0.9)
+
+    gap = silence_bytes(0.9)
+    assert joined[: len(intro_pcm)] == intro_pcm
+    assert joined[len(intro_pcm) : len(intro_pcm) + len(gap)] == gap
+    assert joined[len(intro_pcm) + len(gap) :] == poem_pcm
+    assert pcm_duration_s(joined) == pytest.approx(1.0 + 0.9 + 0.5)
+
+
+def test_join_rejects_negative_gap():
+    with pytest.raises(ValueError):
+        join_intro_and_poem(b"\x00" * 10, b"\x00" * 10, gap_s=-0.1)
+
+
+def _make_fake_job(tmp_path: Path):
+    return run_job(
+        POEM,
+        provider=FakeTTSProvider(duration_s=1.0, cost_usd=0.001),
+        voice="fake-voice",
+        style="slow",
+        takes=1,
+        job_dir=tmp_path / "job",
+        title="Truyện Kiều",
+        author="Nguyễn Du",
+        cache=None,
+        run_nonce="n",
+        provider_name="fake",
+        model="fake-model",
+        intro_enabled=True,
+        intro_text="Dẫn thơ cũ.",
+        concurrency=1,
+    )
+
+
+async def test_retry_intro_keeps_takes_rerenders_only_intro(tmp_path):
+    manifest, _ = await _make_fake_job(tmp_path)
+    job_dir = tmp_path / "job"
+    take_before = (job_dir / "take1.wav").read_bytes()
+    (job_dir / "intro.wav").unlink()
+
+    store = JobStore(job_dir)
+
+    def simulate_intro_failure(current: dict) -> dict:
+        stage_finished(current, "intro", error="intro down")
+        current["intro"]["text"] = "Dẫn thơ người dùng đã sửa."
+        current["state"] = "failed"
+        return current
+
+    store.update(simulate_intro_failure)
+
+    tts = FakeTTSProvider(duration_s=1.5, cost_usd=0.002)
+    retried = await retry_intro(job_dir, tts_provider=tts)
+
+    # Chỉ một lời gọi TTS cho intro, đúng text đã sửa, cùng Giọng/Style của Take.
+    assert tts.calls == [("Dẫn thơ người dùng đã sửa.", "fake-voice", "slow")]
+    assert (job_dir / "take1.wav").read_bytes() == take_before
+    assert (job_dir / "intro.wav").exists()
+    pcm, rate, _, _ = wav_bytes_to_pcm((job_dir / "intro.wav").read_bytes())
+    assert pcm_duration_s(pcm, rate) == pytest.approx(1.5)
+
+    assert retried["stages"]["intro"]["status"] == "done"
+    assert retried["intro"]["enabled"] is True
+    assert retried["intro"]["text"] == "Dẫn thơ người dùng đã sửa."
+    assert retried["intro"]["audio"] == "intro.wav"
+    assert retried["intro"]["cost_usd"] == pytest.approx(0.002)
+    assert retried["state"] == "done"
+    assert not any(
+        error.get("stage") == "intro" for error in retried["errors"]
+    )
+    # takes cũ + 2 lần intro (lần render đầu + retry)
+    assert retried["cost"]["tts"] == pytest.approx(0.001 + 0.001 + 0.002)
+
+
+async def test_retry_intro_requires_existing_takes(tmp_path):
+    store = JobStore(tmp_path / "empty-job")
+    store.create(job_id="empty-job")
+    tts = FakeTTSProvider()
+
+    with pytest.raises(IntroJobError):
+        await retry_intro(store.job_dir, tts_provider=tts)
+
+    assert tts.calls == []
+
+
+async def test_retry_intro_failure_records_error_and_keeps_state_failed(tmp_path):
+    await _make_fake_job(tmp_path)
+    job_dir = tmp_path / "job"
+    store = JobStore(job_dir)
+
+    def simulate(current: dict) -> dict:
+        stage_finished(current, "intro", error="old")
+        current["state"] = "failed"
+        return current
+
+    store.update(simulate)
+    from pipeline.retry import ProviderHTTPError
+
+    tts = FakeTTSProvider(fail_on={1: ProviderHTTPError(500, "boom")})
+
+    with pytest.raises(ProviderHTTPError):
+        await retry_intro(job_dir, tts_provider=tts)
+
+    manifest = store.read()
+    assert manifest["state"] == "failed"
+    assert manifest["stages"]["intro"]["status"] == "failed"
+    assert any(error["stage"] == "intro" for error in manifest["errors"])
+    assert manifest["takes"]
+
+
+def test_cli_suggest_fake_prints_draft(tmp_path, capsys):
+    poem = tmp_path / "poem.txt"
+    poem.write_text(POEM, encoding="utf-8")
+
+    rc = main(["suggest", str(poem), "--title", "Truyện Kiều", "--author", "Nguyễn Du", "--fake"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Dẫn thơ" in out
+    assert "cost_usd" in out

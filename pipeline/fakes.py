@@ -4,13 +4,22 @@ Dùng ở test pipeline/CLI và có thể chạy `--fake` để thử luồng no
 """
 from __future__ import annotations
 
-from .provider import ASRProvider, TTSProvider, register_asr, register_tts
+from .provider import (
+    ASRProvider,
+    TextProvider,
+    TTSProvider,
+    register_asr,
+    register_text,
+    register_tts,
+)
 from .retry import ProviderHTTPError
 from .types import (
     ASRCapabilities,
     AttemptRecord,
     AudioResult,
     Cost,
+    TextCapabilities,
+    TextResult,
     TranscriptResult,
     TTSCapabilities,
 )
@@ -129,5 +138,48 @@ class FakeASRProvider(ASRProvider):
         )
 
 
+class FakeTextProvider(TextProvider):
+    """Text giả cho test: trả draft cấu hình sẵn, không gọi mạng."""
+
+    def __init__(
+        self,
+        *,
+        text: str = "Dẫn thơ: một khoảnh khắc lặng lẽ trước khi bài thơ bắt đầu.",
+        cost_usd: float = 0.0001,
+        fail_on: dict[int, Exception] | None = None,
+    ):
+        self.text = text
+        self.cost_usd = cost_usd
+        self.fail_on = fail_on or {}
+        self.calls: list[str] = []
+        self.name = "fake"
+        self.model = "fake-text-model"
+        self.capabilities = TextCapabilities(
+            pricing={"input_usd_per_1m": 0.30, "output_usd_per_1m": 2.50},
+            max_output_tokens=65536,
+        )
+
+    async def complete(self, prompt: str, **options) -> TextResult:
+        self.calls.append(prompt)
+        call_no = len(self.calls)
+        if call_no in self.fail_on:
+            _raise_failure(self.fail_on[call_no])
+        cost = Cost(usd=self.cost_usd, source="estimated-from-usage")
+        return TextResult(
+            text=self.text,
+            cost=cost,
+            request_id=f"fake-text-{call_no}",
+            attempts=[
+                AttemptRecord(
+                    attempt=0,
+                    status=200,
+                    request_id=f"fake-text-{call_no}",
+                    cost=cost,
+                )
+            ],
+        )
+
+
 register_tts("fake", lambda **kw: FakeTTSProvider(**kw))
 register_asr("fake", lambda **kw: FakeASRProvider(**kw))
+register_text("fake", lambda **kw: FakeTextProvider(**kw))

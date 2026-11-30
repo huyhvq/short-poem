@@ -44,6 +44,7 @@ class TextProvider(abc.ABC):
 
 _TTS_FACTORIES: dict[str, Callable[..., TTSProvider]] = {}
 _ASR_FACTORIES: dict[str, Callable[..., ASRProvider]] = {}
+_TEXT_FACTORIES: dict[str, Callable[..., TextProvider]] = {}
 
 
 def register_tts(name: str, factory: Callable[..., TTSProvider]) -> None:
@@ -72,4 +73,21 @@ def make_asr(name: str, **kwargs) -> ASRProvider:
         factory = _ASR_FACTORIES[name]
     except KeyError:
         raise KeyError(f"unknown ASR provider: {name!r} (đã đăng ký: {sorted(_ASR_FACTORIES)})")
+    return factory(**kwargs)
+
+
+def register_text(name: str, factory: Callable[..., TextProvider]) -> None:
+    _TEXT_FACTORIES[name] = factory
+
+
+def available_text() -> list[str]:
+    """Tên các text provider đã đăng ký (dùng cho thông báo cấu hình)."""
+    return sorted(_TEXT_FACTORIES)
+
+
+def make_text(name: str, **kwargs) -> TextProvider:
+    try:
+        factory = _TEXT_FACTORIES[name]
+    except KeyError:
+        raise KeyError(f"unknown text provider: {name!r} (đã đăng ký: {sorted(_TEXT_FACTORIES)})")
     return factory(**kwargs)

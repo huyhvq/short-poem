@@ -85,6 +85,7 @@ class TextResult:
     cost: Cost | None = None
     request_id: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    attempts: list[AttemptRecord] = field(default_factory=list)
 
 
 @dataclass

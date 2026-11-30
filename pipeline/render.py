@@ -15,6 +15,7 @@ from . import fakes, tts  # noqa: F401  (đăng ký provider "fake", "gemini")
 from .audio import pcm_to_wav_bytes
 from .cache import TTSCache, take_id
 from .config import Config
+from .intro import IntroSuggestionError, render_intro, suggest_intro
 from .jobstore import (
     JobStore,
     cost_breakdown,
@@ -24,7 +25,7 @@ from .jobstore import (
     stage_running,
 )
 from .normalize import normalize
-from .provider import TTSProvider, make_tts
+from .provider import TextProvider, TTSProvider, make_tts
 from .tts import ProviderHTTPError
 from .types import CostLogEntry, TakeRecord, make_cost_log_entry
 
@@ -89,6 +90,57 @@ def _tts_attempt_entries(
         )
         for attempt in attempts
     ]
+
+
+def _provider_attempt_entries(
+    attempts,
+    *,
+    stage: str,
+    provider: str,
+    model: str,
+    voice: str = "",
+    fallback_cost: float = 0.0,
+    fallback_request_id: str = "",
+    error: str = "",
+) -> list[CostLogEntry]:
+    """Cost log cho intro (stage tts/text) tách khỏi Take của Bài thơ."""
+    if attempts:
+        return [
+            make_cost_log_entry(
+                stage=stage,
+                provider=provider,
+                model=model,
+                voice=voice,
+                attempt=attempt.attempt,
+                status=attempt.status,
+                request_id=attempt.request_id,
+                cost=attempt.cost,
+                error=attempt.error,
+                usage=attempt.usage,
+            )
+            for attempt in attempts
+        ]
+    return [
+        make_cost_log_entry(
+            stage=stage,
+            provider=provider,
+            model=model,
+            voice=voice,
+            attempt=0,
+            status=0 if error else 200,
+            request_id=fallback_request_id,
+            cost_usd=fallback_cost,
+            error=error,
+        )
+    ]
+
+
+def _sum_attempt_cost(attempts, billed: float) -> float:
+    if not attempts:
+        return billed
+    return sum(
+        attempt.cost.usd for attempt in attempts if attempt.cost is not None
+    )
 
 
 async def render_takes(
@@ -189,6 +241,154 @@ async def render_takes(
     return records
 
 
+async def _run_intro_stage(
+    *,
+    store: JobStore,
+    job_dir: Path,
+    tts_provider: TTSProvider,
+    text_provider: TextProvider | None,
+    poem_text: str,
+    title: str,
+    author: str,
+    voice: str,
+    style: str | None,
+    provider_name: str,
+    model: str,
+    intro_suggest: bool,
+    intro_state: dict,
+) -> None:
+    """Sinh Dẫn thơ (nếu bật); lỗi được ghi vào stage intro, không ném ra ngoài."""
+    entries: list[CostLogEntry] = []
+    text_value = intro_state["text"]
+    try:
+        if intro_suggest:
+            if text_provider is None:
+                raise IntroSuggestionError(
+                    "thiếu text provider để gợi ý Dẫn thơ"
+                )
+            text_name = getattr(text_provider, "name", "") or "gemini"
+            text_model = getattr(text_provider, "model", "") or ""
+            try:
+                suggestion = await suggest_intro(
+                    text_provider, poem_text, title=title, author=author
+                )
+            except Exception as exc:  # noqa: BLE001 - ghi cost attempt rồi báo intro lỗi
+                attempts = list(getattr(exc, "attempts", []) or [])
+                entries.extend(
+                    _provider_attempt_entries(
+                        attempts,
+                        stage="text",
+                        provider=text_name,
+                        model=text_model,
+                        error=str(exc),
+                    )
+                )
+                intro_state["attempt_text"] += _sum_attempt_cost(attempts, 0.0)
+                intro_state["text"] = text_value
+                raise
+            text_value = suggestion.text
+            text_billed = suggestion.cost.usd if suggestion.cost else 0.0
+            text_attempt = _sum_attempt_cost(suggestion.attempts, text_billed)
+            intro_state["cost_text"] += text_billed
+            intro_state["attempt_text"] += text_attempt
+            entries.extend(
+                _provider_attempt_entries(
+                    suggestion.attempts,
+                    stage="text",
+                    provider=text_name,
+                    model=text_model,
+                    fallback_cost=text_billed,
+                    fallback_request_id=suggestion.request_id,
+                )
+            )
+
+        intro_state["text"] = text_value
+        if not text_value:
+            raise IntroSuggestionError(
+                "Dẫn thơ bật nhưng chưa có nội dung; hãy gợi ý hoặc nhập text."
+            )
+        try:
+            audio = await render_intro(
+                tts_provider, text_value, voice=voice, style=style
+            )
+        except Exception as exc:  # noqa: BLE001 - ghi cost attempt rồi báo intro lỗi
+            attempts = list(getattr(exc, "attempts", []) or [])
+            entries.extend(
+                _provider_attempt_entries(
+                    attempts,
+                    stage="tts",
+                    provider=provider_name,
+                    model=model,
+                    voice=voice,
+                    error=str(exc),
+                )
+            )
+            intro_state["attempt_tts"] += _sum_attempt_cost(attempts, 0.0)
+            raise
+
+        (job_dir / "intro.wav").write_bytes(
+            pcm_to_wav_bytes(
+                audio.audio, audio.sample_rate, audio.channels, audio.sampwidth
+            )
+        )
+        billed = audio.cost.usd
+        attempt_cost = _sum_attempt_cost(audio.attempts, billed)
+        intro_state["cost_tts"] += billed
+        intro_state["attempt_tts"] += attempt_cost
+        entries.extend(
+            _provider_attempt_entries(
+                audio.attempts,
+                stage="tts",
+                provider=provider_name,
+                model=model,
+                voice=voice,
+                fallback_cost=billed,
+                fallback_request_id=audio.request_id,
+            )
+        )
+        intro_payload = {
+            "enabled": True,
+            "text": text_value,
+            "audio": "intro.wav",
+            "cost": billed,
+            "cost_usd": billed,
+            "provider": {
+                "name": provider_name,
+                "model": model,
+                "voice": voice,
+                "style": style,
+                "request_id": audio.request_id,
+            },
+        }
+
+        def finish_intro(current: dict) -> dict:
+            stage_finished(current, "intro")
+            current["intro"] = intro_payload
+            stage_running(current, "takes")
+            current["state"] = "running"
+            return current
+
+        store.update(finish_intro)
+    except Exception as exc:  # noqa: BLE001 - Dẫn thơ lỗi: Job failed nhưng giữ Takes
+        intro_state["failed"] = True
+
+        def fail_intro(current: dict) -> dict:
+            stage_finished(current, "intro", error=str(exc))
+            record_error(current, "intro", exc)
+            intro = dict(current.get("intro") or {})
+            intro["enabled"] = True
+            intro["text"] = intro_state["text"]
+            current["intro"] = intro
+            stage_running(current, "takes")
+            current["state"] = "running"
+            return current
+
+        store.update(fail_intro)
+        store.append_cost_log(entries)
+    else:
+        store.append_cost_log(entries)
+
+
 async def run_job(
     poem_text: str,
     *,
@@ -204,6 +404,10 @@ async def run_job(
     provider_name: str = "gemini",
     model: str = "gemini-3.8-flash-tts",
     concurrency: int = 2,
+    intro_enabled: bool = False,
+    intro_text: str | None = None,
+    intro_suggest: bool = False,
+    text_provider: TextProvider | None = None,
 ):
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
@@ -254,11 +458,40 @@ async def run_job(
             }
         )
         stage_finished(current, "normalize")
-        stage_running(current, "takes")
+        if intro_enabled:
+            stage_running(current, "intro")
+        else:
+            stage_running(current, "takes")
         current["state"] = "running"
         return current
 
     store.update(finish_normalize)
+
+    # Stage intro chạy trước Takes; lỗi intro KHÔNG chặn Takes (ADR-0005).
+    intro_state = {
+        "failed": False,
+        "text": (intro_text or "").strip(),
+        "cost_tts": 0.0,
+        "attempt_tts": 0.0,
+        "cost_text": 0.0,
+        "attempt_text": 0.0,
+    }
+    if intro_enabled:
+        await _run_intro_stage(
+            store=store,
+            job_dir=job_dir,
+            tts_provider=provider,
+            text_provider=text_provider,
+            poem_text=poem_text,
+            title=title,
+            author=author,
+            voice=voice,
+            style=style,
+            provider_name=provider_name,
+            model=model,
+            intro_suggest=intro_suggest,
+            intro_state=intro_state,
+        )
 
     cost_log: list[CostLogEntry] = []
     try:
@@ -344,16 +577,22 @@ async def run_job(
 
     total_cost = sum(take["cost_usd"] for take in takes_meta)
     attempt_cost = sum(take["attempt_cost_usd"] for take in takes_meta)
-    cost = cost_breakdown(tts=total_cost, attempt_tts=attempt_cost)
+    cost = cost_breakdown(
+        tts=total_cost + intro_state["cost_tts"],
+        text=intro_state["cost_text"],
+        attempt_tts=attempt_cost + intro_state["attempt_tts"],
+        attempt_text=intro_state["attempt_text"],
+    )
 
     def finish_takes(current: dict) -> dict:
         current["takes"] = takes_meta
         current["cost"] = cost
-        current["cost_usd"] = total_cost
-        current["attempt_cost_usd"] = attempt_cost
+        current["cost_usd"] = cost["cost_usd"]
+        current["attempt_cost_usd"] = cost["attempt_cost_usd"]
         # Render-only Job: stage takes xong thì phần render đã done; score/mix
         # vẫn pending để các stage sau cập nhật tiếp trên cùng manifest.
-        current["state"] = "done"
+        # Dẫn thơ lỗi thì Job vẫn `failed` dù Takes đã có (ADR-0005).
+        current["state"] = "failed" if intro_state["failed"] else "done"
         stage_finished(current, "takes")
         return current
 

@@ -44,6 +44,8 @@ class Config:
     tts_concurrency: int = 2
     asr_provider: str = "gemini"
     asr_model: str = "gemini-3.5-transcribe"
+    text_provider: str = "gemini"
+    text_model: str = "gemini-3.5-flash-lite"
     takes_default: int = 3
     takes_max: int = 5
     music_path: str = "music/default.m4a"
@@ -70,6 +72,8 @@ class Config:
             tts_concurrency=int(merged.get("TTS_CONCURRENCY", "2")),
             asr_provider=merged.get("ASR_PROVIDER", "gemini"),
             asr_model=merged.get("ASR_MODEL", "gemini-3.5-transcribe"),
+            text_provider=merged.get("TEXT_PROVIDER", "gemini"),
+            text_model=merged.get("TEXT_MODEL", "gemini-3.5-flash-lite"),
             takes_default=int(merged.get("TAKES_DEFAULT", "3")),
             takes_max=int(merged.get("TAKES_MAX", "5")),
             music_path=merged.get("MUSIC_PATH", "music/default.m4a"),
@@ -88,6 +92,10 @@ class Config:
         stage = "tts_lite" if "lite" in self.tts_model else "tts"
         pricing = self.gemini(stage).get("pricing", {})
         return pricing or self.gemini_pricing("tts")
+
+    def text_pricing(self) -> dict:
+        """Pricing của text model đang chọn trong `providers.yaml`."""
+        return self.gemini("text").get("pricing", {})
 
     def gemini_base_url(self) -> str:
         return self.providers.get("gemini", {}).get(
