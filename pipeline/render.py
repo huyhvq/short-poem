@@ -83,18 +83,27 @@ async def render_takes(
     provider_name: str,
     model: str,
     cost_log: list[CostLogEntry] | None = None,
+    start_index: int = 0,
 ) -> list[TakeRecord]:
+    """Render `takes` Take; `start_index` giữ index/cache id khớp Job khi append.
+
+    `TakeRecord.index` vẫn là index trong batch (0..takes-1); `start_index` chỉ
+    dùng cho `take_id` và cost log để khớp vị trí Take thật trong manifest.
+    """
     sem = asyncio.Semaphore(max(1, concurrency))
 
     async def one(index: int) -> TakeRecord:
         async with sem:
-            tid = take_id(provider_name, model, voice, style, speech_text, {}, index, run_nonce)
+            manifest_index = start_index + index
+            tid = take_id(
+                provider_name, model, voice, style, speech_text, {}, manifest_index, run_nonce
+            )
             common = {
                 "stage": "tts",
                 "provider": provider_name,
                 "model": model,
                 "voice": voice,
-                "take_index": index,
+                "take_index": manifest_index,
                 "take_id": tid,
             }
             if cache is not None:
@@ -107,7 +116,7 @@ async def render_takes(
                                 provider=provider_name,
                                 model=model,
                                 voice=voice,
-                                take_index=index,
+                                take_index=manifest_index,
                                 take_id=tid,
                                 cached=True,
                                 attempt=-1,
@@ -145,6 +154,72 @@ async def render_takes(
             raise result
         records.append(result)
     return records
+
+
+def take_costs(record: TakeRecord) -> tuple[float, float]:
+    """(billed, attempt_cost) của một **Take**; cache hit không tính tiền lại (ADR-0001)."""
+    if record.cached:
+        return 0.0, 0.0
+    billed = record.result.cost.usd
+    attempt_cost = (
+        sum(
+            attempt.cost.usd
+            for attempt in record.result.attempts
+            if attempt.cost is not None
+        )
+        if record.result.attempts
+        else billed
+    )
+    return billed, attempt_cost
+
+
+def write_take_wav(job_dir: Path | str, index: int, record: TakeRecord) -> None:
+    """Ghi WAV export của Take tại đúng `index` (0-based) trong Job."""
+    job_dir = Path(job_dir)
+    wav = pcm_to_wav_bytes(
+        record.result.audio,
+        record.result.sample_rate,
+        record.result.channels,
+        record.result.sampwidth,
+    )
+    (job_dir / f"take{index + 1}.wav").write_bytes(wav)
+
+
+def take_manifest_entry(
+    record: TakeRecord,
+    *,
+    index: int,
+    provider_name: str,
+    model: str,
+    voice: str,
+    style: str | None,
+) -> dict:
+    """Field manifest v2 cho một **Take**; dùng chung render và append."""
+    billed, attempt_cost = take_costs(record)
+    return {
+        "index": index,
+        "take_id": record.take_id,
+        "audio": f"take{index + 1}.wav",
+        "cached": record.cached,
+        "duration_s": record.result.duration_s,
+        "provider": {
+            "name": provider_name,
+            "model": model,
+            "voice": voice,
+            "style": style,
+            "request_id": record.result.request_id,
+            "cached": record.cached,
+        },
+        "cost_usd": billed,
+        "attempt_cost_usd": attempt_cost,
+        "original_cost_usd": record.result.cost.usd,
+        "cost_source": record.result.cost.source,
+        "request_id": record.result.request_id,
+        "attempts": [asdict(attempt) for attempt in record.result.attempts],
+        "transcript": None,
+        "score": None,
+        "selected": False,
+    }
 
 
 async def _run_intro_stage(
@@ -265,6 +340,8 @@ async def run_job(
     concurrency: int = 2,
     intro_enabled: bool = False,
     intro_text: str | None = None,
+    rhythm=None,
+    manifest_extra: dict | None = None,
 ):
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
@@ -284,13 +361,20 @@ async def run_job(
         run_nonce=run_nonce,
         warnings=[],
     )
+    # Metadata do API truyền vào phải sống sót qua reset manifest của lần render mới.
+    if manifest_extra:
+        manifest.update(manifest_extra)
     manifest["state"] = "running"
     stage_running(manifest, "normalize")
     store.write(manifest)
 
     try:
         norm = normalize(
-            poem_text, title=title, author=author, capabilities=provider.capabilities
+            poem_text,
+            title=title,
+            author=author,
+            capabilities=provider.capabilities,
+            rhythm=rhythm,
         )
     except Exception as exc:
         def fail_normalize(current: dict) -> dict:
@@ -375,54 +459,18 @@ async def run_job(
 
     takes_meta = []
     for record in records:
-        wav = pcm_to_wav_bytes(
-            record.result.audio,
-            record.result.sample_rate,
-            record.result.channels,
-            record.result.sampwidth,
-        )
-        (job_dir / f"take{record.index + 1}.wav").write_bytes(wav)
+        write_take_wav(job_dir, record.index, record)
         # Cache hit không tính tiền lại (ADR-0001). Retry không làm tăng cost của Take;
         # cost thực của mọi attempt nằm ở attempt_cost_usd + cost_log.
-        if record.cached:
-            billed = 0.0
-            attempt_cost = 0.0
-        else:
-            billed = record.result.cost.usd
-            attempt_cost = (
-                sum(
-                    attempt.cost.usd
-                    for attempt in record.result.attempts
-                    if attempt.cost is not None
-                )
-                if record.result.attempts
-                else billed
-            )
         takes_meta.append(
-            {
-                "index": record.index,
-                "take_id": record.take_id,
-                "audio": f"take{record.index + 1}.wav",
-                "cached": record.cached,
-                "duration_s": record.result.duration_s,
-                "provider": {
-                    "name": provider_name,
-                    "model": model,
-                    "voice": voice,
-                    "style": style,
-                    "request_id": record.result.request_id,
-                    "cached": record.cached,
-                },
-                "cost_usd": billed,
-                "attempt_cost_usd": attempt_cost,
-                "original_cost_usd": record.result.cost.usd,
-                "cost_source": record.result.cost.source,
-                "request_id": record.result.request_id,
-                "attempts": [asdict(attempt) for attempt in record.result.attempts],
-                "transcript": None,
-                "score": None,
-                "selected": False,
-            }
+            take_manifest_entry(
+                record,
+                index=record.index,
+                provider_name=provider_name,
+                model=model,
+                voice=voice,
+                style=style,
+            )
         )
 
     total_cost = sum(take["cost_usd"] for take in takes_meta)

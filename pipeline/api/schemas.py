@@ -1,0 +1,23 @@
+"""Pydantic request/response schemas cho API render (spec §API và UI)."""
+from __future__ import annotations
+
+from pydantic import BaseModel
+
+
+class RenderRequest(BaseModel):
+    """Body của `POST /api/render` — một **Bài thơ** và tuỳ chọn render."""
+
+    poem: str
+    title: str = ""
+    author: str = ""
+    voice: str | None = None
+    style: str | None = None
+    rhythm: str | None = None
+    mix_preset: str | None = None
+    takes: int | None = None
+    # Spec §Dẫn thơ: UI mặc định bật checkbox. Ở API, bỏ trống = tắt vì chưa có
+    # intro_text thì intro stage sẽ fail; UI gửi `intro=True` sau khi người dùng
+    # gợi ý/sửa Dẫn thơ.
+    intro: bool = False
+    intro_text: str | None = None
+    music: str | None = None

@@ -1,0 +1,311 @@
+"""FastAPI app cho console local (spec §API và UI).
+
+Chỉ bind localhost ở `main.py`; không auth, không multi-tenant. Manifest vẫn là
+source of truth — API chỉ đọc/ghi qua `JobStore` và worker.
+"""
+from __future__ import annotations
+
+import secrets
+import shutil
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+
+from ..config import Config
+from ..jobstore import JobStore, ManifestError
+from ..mix import load_mix_book
+from ..recent import load_recent
+from ..render import build_provider
+from ..rhythm import load_rhythm_book
+from ..score import load_thresholds
+from ..score_job import build_asr_provider
+from ..text import build_text_provider
+from .controls_routes import router as controls_router
+from .events import event_stream
+from .paths import resolve_job_file
+from .payload import enrich_job_payload
+from .schemas import RenderRequest
+from .worker import RenderWorker
+
+MEDIA_TYPES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".json": "application/json",
+    ".txt": "text/plain",
+}
+
+
+def _build_missing_providers(config: Config, tts_provider, asr_provider, text_provider):
+    """Tạo provider từ Config khi không được inject; fail-fast nếu thiếu key."""
+    if tts_provider is not None and asr_provider is not None and text_provider is not None:
+        return tts_provider, asr_provider, text_provider
+
+    if not config.gemini_api_key:
+        raise RuntimeError(
+            "thiếu GEMINI_API_KEY: inject provider giả cho test hoặc set "
+            "GEMINI_API_KEY trong .env / biến môi trường để chạy provider Gemini."
+        )
+
+    if tts_provider is None:
+        try:
+            tts_provider = build_provider(config)
+        except (ValueError, KeyError) as exc:
+            raise RuntimeError(f"không tạo được TTS provider: {exc}") from exc
+    if asr_provider is None:
+        try:
+            asr_provider = build_asr_provider(config)
+        except Exception as exc:  # noqa: BLE001 - ASRConfigError/ValueError
+            raise RuntimeError(f"không tạo được ASR provider: {exc}") from exc
+    if text_provider is None:
+        try:
+            text_provider = build_text_provider(config)
+        except Exception as exc:  # noqa: BLE001 - TextConfigError
+            raise RuntimeError(f"không tạo được text provider: {exc}") from exc
+    return tts_provider, asr_provider, text_provider
+
+
+def create_app(
+    *,
+    config: Config | None = None,
+    tts_provider=None,
+    asr_provider=None,
+    text_provider=None,
+    jobs_root: str | Path = "jobs",
+    cache_root: str | Path = "cache",
+    mix_book=None,
+    thresholds: dict | None = None,
+    music_path: str | Path | None = None,
+    start_worker: bool = True,
+) -> FastAPI:
+    config = config or Config.load()
+    tts_provider, asr_provider, text_provider = _build_missing_providers(
+        config, tts_provider, asr_provider, text_provider
+    )
+    mix_book = mix_book or load_mix_book()
+    rhythm_book = load_rhythm_book()
+    thresholds = thresholds or load_thresholds()
+    jobs_root = Path(jobs_root)
+    cache_root = Path(cache_root)
+    music = str(music_path if music_path is not None else config.music_path)
+
+    worker = RenderWorker(
+        config=config,
+        tts_provider=tts_provider,
+        asr_provider=asr_provider,
+        jobs_root=jobs_root,
+        cache_root=cache_root,
+        mix_book=mix_book,
+        rhythm_book=rhythm_book,
+        thresholds=thresholds,
+        music_path=music,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_worker:
+            await worker.start()
+        try:
+            yield
+        finally:
+            if start_worker:
+                await worker.stop()
+
+    app = FastAPI(title="short-poem", lifespan=lifespan)
+
+    app.state.config = config
+    app.state.tts_provider = tts_provider
+    app.state.asr_provider = asr_provider
+    app.state.text_provider = text_provider
+    app.state.jobs_root = jobs_root
+    app.state.cache_root = cache_root
+    app.state.mix_book = mix_book
+    app.state.rhythm_book = rhythm_book
+    app.state.thresholds = thresholds
+    app.state.music_path = music
+    app.state.worker = worker
+
+    def _job_store(job_id: str) -> JobStore:
+        return JobStore(jobs_root / job_id)
+
+    @app.post("/api/render", status_code=202)
+    async def render(body: RenderRequest):
+        if not body.poem or not body.poem.strip():
+            raise HTTPException(status_code=400, detail="poem không được rỗng")
+        takes = worker.resolve_takes(body)
+        if takes < 1 or takes > config.takes_max:
+            raise HTTPException(
+                status_code=400,
+                detail=f"takes phải trong 1..{config.takes_max}, nhận {takes}",
+            )
+        if body.rhythm is not None and body.rhythm not in rhythm_book.presets:
+            raise HTTPException(
+                status_code=400,
+                detail=f"không có Preset nhịp {body.rhythm!r} "
+                f"(đã có: {sorted(rhythm_book.presets)})",
+            )
+        if body.mix_preset is not None and body.mix_preset not in mix_book.presets:
+            raise HTTPException(
+                status_code=400,
+                detail=f"không có Preset mix {body.mix_preset!r} "
+                f"(đã có: {sorted(mix_book.presets)})",
+            )
+
+        job_id = f"job-{secrets.token_hex(4)}"
+        while (jobs_root / job_id).exists():
+            job_id = f"job-{secrets.token_hex(4)}"
+        job_dir = jobs_root / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        voice = worker.resolve_voice(body)
+        style = body.style or config.tts_style
+        job_music = body.music or music
+        mix_preset = body.mix_preset or mix_book.selected
+        rhythm = body.rhythm or rhythm_book.selected
+
+        store = JobStore(job_dir)
+        store.create(
+            job_id=job_id,
+            title=body.title,
+            author=body.author,
+            voice=voice,
+            style=style,
+            takes_requested=takes,
+            rhythm=rhythm,
+            mix_preset=mix_preset,
+            music=job_music,
+            intro={
+                "enabled": bool(body.intro),
+                "text": body.intro_text or "",
+                "audio": None,
+                "cost": 0.0,
+                "cost_usd": 0.0,
+            },
+            worker_finished=False,
+            state="queued",
+        )
+        store.write_text("poem.txt", body.poem)
+        await worker.submit(job_id, body)
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "state": "queued",
+                "events_url": f"/api/jobs/{job_id}/events",
+                "self_url": f"/api/jobs/{job_id}",
+            },
+        )
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str):
+        store = _job_store(job_id)
+        if not store.exists:
+            raise HTTPException(status_code=404, detail=f"không có Job {job_id!r}")
+        try:
+            manifest = store.read()
+        except ManifestError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        return enrich_job_payload(job_id, manifest)
+
+    @app.get("/api/jobs/{job_id}/events")
+    async def get_events(job_id: str):
+        store = _job_store(job_id)
+        if not store.exists:
+            raise HTTPException(status_code=404, detail=f"không có Job {job_id!r}")
+        return StreamingResponse(
+            event_stream(store),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/jobs")
+    async def list_jobs(limit: int = Query(20, ge=0)):
+        entries = load_recent(jobs_root, limit=limit)
+        jobs = []
+        for entry in entries:
+            item = {
+                "job_id": entry.job_id,
+                "state": entry.state,
+                "title": entry.title,
+                "cost_usd": entry.cost_usd,
+                "created_at": entry.created_at,
+                "url": f"/api/jobs/{entry.job_id}",
+            }
+            if entry.error:
+                item["error"] = entry.error
+            jobs.append(item)
+        return {"jobs": jobs}
+
+    @app.get("/api/presets")
+    async def get_presets():
+        rhythm_presets = []
+        for preset in rhythm_book.presets.values():
+            rhythm_presets.append(
+                {
+                    "name": preset.name,
+                    "label": preset.label,
+                    "caesura": {
+                        meter: {key: list(values) for key, values in table.items()}
+                        for meter, table in preset.caesura.items()
+                    },
+                    "pause_seconds": dict(preset.pause_seconds),
+                }
+            )
+        mix_presets = [
+            {
+                "name": preset.name,
+                "label": preset.label,
+                "music_db": preset.music_db,
+            }
+            for preset in mix_book.presets.values()
+        ]
+        return {
+            "rhythm": {
+                "selected": rhythm_book.selected,
+                "presets": rhythm_presets,
+            },
+            "mix": {"selected": mix_book.selected, "presets": mix_presets},
+            "voices": {
+                "selected": config.voice_id(),
+                "voices": list(config.voices.get("voices") or []),
+            },
+            "capabilities": {
+                "tts": asdict(tts_provider.capabilities),
+                "asr": asdict(asr_provider.capabilities),
+                "text": asdict(text_provider.capabilities),
+            },
+        }
+
+    @app.get("/api/health")
+    async def get_health():
+        ffmpeg_ready = bool(shutil.which("ffmpeg"))
+        music_ready = Path(music).exists()
+        provider_key = bool(config.gemini_api_key)
+        status = "ok" if (ffmpeg_ready and music_ready and provider_key) else "degraded"
+        return {
+            "ffmpeg": ffmpeg_ready,
+            "music_ready": music_ready,
+            "provider_key": provider_key,
+            "status": status,
+        }
+
+    @app.get("/api/jobs/{job_id}/files/{filename:path}")
+    async def get_job_file(job_id: str, filename: str):
+        try:
+            target = resolve_job_file(jobs_root, job_id, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        media_type = MEDIA_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        return FileResponse(target, media_type=media_type)
+
+    app.include_router(controls_router)
+    return app

@@ -122,6 +122,7 @@ def build_preview(
     emphasis_spans: list[EmphasisSpan] | None = None,
     capabilities: Any | None = None,
     price_info: dict[str, Any] | None = None,
+    takes: int = 1,
 ) -> dict[str, Any]:
     """Dựng dict preview (JSON-friendly) từ normalize + cost estimate."""
     if isinstance(rhythm, RhythmPreset):
@@ -142,7 +143,7 @@ def build_preview(
         emphasis_spans=emphasis_spans,
     )
     cost_usd, cost_basis, pricing_available = estimate_cost(
-        result.estimated_duration_s, price_info
+        result.estimated_duration_s, price_info, takes=takes
     )
     return {
         "title": title,

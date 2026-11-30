@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Turns a 4–8 line Vietnamese poem into slow, solemn recitation audio: normalize → optional **Dẫn thơ** → multiple TTS **Takes** → ASR transcript → **Score** → **Auto-pick** → **Preset mix** + **Final**. API and UI are later milestones. Phase 1 uses Gemini direct for TTS/ASR/text only. Source of truth is `docs/spec.md`; domain vocabulary is `GLOSSARY.md`.
+Turns a 4–8 line Vietnamese poem into slow, solemn recitation audio: normalize → optional **Dẫn thơ** → multiple TTS **Takes** → ASR transcript → **Score** → **Auto-pick** → **Preset mix** + **Final**. The local console API (`pipeline.api`) is implemented; the UI is the remaining milestone. Phase 1 uses Gemini direct for TTS/ASR/text only. Source of truth is `docs/spec.md`; domain vocabulary is `GLOSSARY.md`.
 
 Read `GLOSSARY.md` before naming domain concepts and use its terms verbatim (e.g. **Bài thơ**, **Dòng**, **Tiếng**, **Văn bản đọc**, **Take**, **Attempt**, **Hard-fail**, **Auto-pick**). It explicitly lists avoided synonyms. Architectural decisions are in `docs/adr/` (0001–0009); surface conflicts rather than overriding them silently.
 
@@ -30,6 +30,7 @@ dc pipeline.mix jobs/job-<id> --preset san_khau
 dc pipeline.mix jobs/job-<id> --preset san_khau_kho
 dc pipeline.audition --out audition
 dc pipeline.recent [--limit 10] [--json]
+dc pipeline.api [--host 127.0.0.1] [--port 8000]   # console API + worker + SSE
 ```
 
 Native (needs Python 3.14 + system ffmpeg/ffprobe):
@@ -40,6 +41,7 @@ pip install -e ".[dev]"
 pytest
 pytest tests/test_score.py::test_hard_fail_on_high_cer   # single test
 python -m pipeline.mix jobs/job-<id> --preset san_khau_kho
+python -m pipeline.api
 ```
 
 There is no linter, formatter, or CI configured. Tests never hit the network: provider calls are faked (`pipeline/fakes.py`) or HTTP-mocked with `httpx.MockTransport`. `asyncio_mode = "auto"`, so async tests need no decorator.
@@ -55,10 +57,12 @@ Each CLI entrypoint is an orchestrator over small, mostly pure stage modules:
 - `pipeline.mix` — reads the selected Take (+ `intro.wav` joined by 0.9 s silence), runs the preset ffmpeg graph and writes `final.wav`/`final.mp3`. Remix only reads WAVs, so changing **Preset mix** never calls TTS; a failed mix keeps the Takes.
 - `pipeline.audition` — voice-catalog audition gate; writes `audition/<voice_id>.wav` and picks `voice_id` + `f0_band` for `presets/voices.yaml`.
 - `pipeline.recent` — reads all `jobs/*/manifest.json` through `JobStore`, tolerating legacy/corrupt manifests.
+- `pipeline.controls` — Job-scoped control layer shared by the API: 0đ preview (`normalize` only), append Take (renders exactly N, reuses `speech_text.txt`/cache, optionally scores new Takes), select Take + remix (no TTS), and intro suggest/retry+resume mix. Busy Jobs (`queued/running`) raise `JobBusyError`.
+- `pipeline.api` — `create_app()` builds a FastAPI app with injected providers (fakes in tests). `RenderWorker` drains an `asyncio.Queue` and runs normalize → intro → takes → score → mix per Job; SSE (`/api/jobs/{id}/events`) polls the manifest until `worker_finished`. Routes cover render/jobs/presets/health/files plus the control endpoints; they return the same enriched Job payload (`urls`, per-Take `audio_url`) and bind localhost by default. Heavy control actions run inline in the handler (ADR-0010); FFmpeg goes through `asyncio.to_thread`.
 
 **JobStore is the only writer of `manifest.json`.** All stage updates go through `JobStore.update()`/`aupdate()`; it normalizes manifest v2, writes atomically (temp file + `os.replace`) and locks per Job (thread lock + `flock` + `asyncio.Lock`). A stage must never read-modify-write the file directly, or it will clobber fields written by another stage. `append_cost_log()` is the only path for `cost_log.jsonl`. `infer_state()` is the shared post-stage state rule: intro failure → `failed`, another stage failing with Takes → `partial`.
 
-Manifest shape: `schema_version: 2`, `state` (`queued/running/partial/done/failed`), `stages` (`normalize/intro/takes/score/mix`, each with `status/started/finished/error`), `takes[]`, aggregated `cost` (single shape from `cost_breakdown()`: `tts/asr/text`, `total`, `cost_usd`, `attempt_*`), `errors[]`, `selected_take/selected_mode/selected_reason`, `intro`, `final`. Take fields include `transcript`, `asr_status` (`ok/unscored/error`), `asr_cost_usd`, `asr_attempt_cost_usd`, `score`, `selected`. `selected_mode` is `auto` / `override` / `best_effort`.
+Manifest shape: `schema_version: 2`, `state` (`queued/running/partial/done/failed`), `stages` (`normalize/intro/takes/score/mix`, each with `status/started/finished/error`), `takes[]`, aggregated `cost` (single shape from `cost_breakdown()`: `tts/asr/text`, `total`, `cost_usd`, `attempt_*`), `errors[]`, `selected_take/selected_mode/selected_reason`, `intro`, `final`. Take fields include `transcript`, `asr_status` (`ok/unscored/error`), `asr_cost_usd`, `asr_attempt_cost_usd`, `score`, `selected`. `selected_mode` is `auto` / `override` / `best_effort`. API-created Jobs also store `takes_requested`, `rhythm`, `mix_preset`, `music`, and `worker_finished` (SSE termination marker).
 
 **Providers** are registered in a registry (`pipeline/provider.py`); the pipeline receives instances, never imports an SDK directly. Registration happens on module import — `render.py` imports `fakes, tts`, `score_job.py` imports `asr`, `intro.py` imports `fakes, text`. A new adapter must be imported somewhere or `make_tts`/`make_asr`/`make_text` won't see it. All adapters share `pipeline/retry.py` (`post_with_retry`, returning per-Attempt records even on failure) and `pipeline/usage.py` (token shapes from Gemini). Cost is always estimated from usage × `presets/providers.yaml` pricing, with a 25 audio-tokens/second fallback; Gemini returns no USD.
 

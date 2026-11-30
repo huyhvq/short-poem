@@ -1,0 +1,511 @@
+"""Lớp điều khiển dùng lại cho API — preview, append Take, chọn Take, Dẫn thơ.
+
+Mọi thao tác đọc/ghi manifest qua `JobStore`; chỉ stage được yêu cầu mới gọi provider.
+Preview và remix là 0đ; append Take gọi đúng số TTS được yêu cầu; retry Dẫn thơ chỉ
+render lại intro và giữ nguyên Take (ADR-0001, ADR-0005).
+"""
+from __future__ import annotations
+
+import asyncio
+import secrets
+from pathlib import Path
+
+from .intro import IntroSuggestionError, retry_intro, suggest_intro
+from .jobstore import (
+    JobStore,
+    ManifestError,
+    cost_breakdown,
+    infer_state,
+    new_stage,
+)
+from .mix import mix_job
+from .preview import build_preview
+from .render import render_takes, take_manifest_entry, write_take_wav
+from .score_job import score_job
+from .types import TextResult, attempt_cost_usd, make_attempt_entries
+
+BUSY_STATES = ("queued", "running")
+
+
+class ControlsError(RuntimeError):
+    """Job/Take/request không hợp lệ cho thao tác điều khiển."""
+
+
+class JobBusyError(ControlsError):
+    """Job đang queued/running; không thể điều khiển cho tới khi render xong."""
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _read_manifest(job_dir: Path) -> tuple[JobStore, dict]:
+    store = JobStore(job_dir)
+    try:
+        return store, store.read()
+    except ManifestError as exc:
+        raise ControlsError(str(exc)) from exc
+
+
+def _ensure_idle(manifest: dict, job_dir: Path) -> None:
+    state = manifest.get("state")
+    if state in BUSY_STATES:
+        raise JobBusyError(
+            f"Job {job_dir} đang {state}; chờ render xong rồi thao tác."
+        )
+
+
+def _resolve_poem(job_dir: Path, poem: str | None) -> str:
+    if poem is not None:
+        return poem
+    path = job_dir / "poem.txt"
+    if not path.exists():
+        raise ControlsError(f"thiếu poem.txt trong Job: {path}")
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ControlsError(f"không đọc được poem.txt: {exc}") from exc
+
+
+def _provider_identity(provider) -> tuple[str, str]:
+    """(provider name, model) của một adapter, dùng cho cost log."""
+    return (
+        str(getattr(provider, "name", "") or ""),
+        str(getattr(provider, "model", "") or ""),
+    )
+
+
+def _take_provider_context(manifest: dict) -> tuple[str, str | None, str, str]:
+    """Giọng/Style/Provider/model của Job, ưu tiên Take đã có rồi tới manifest."""
+    takes = manifest.get("takes") or []
+    first = (takes[0].get("provider") or {}) if takes else {}
+    voice = first.get("voice") or manifest.get("voice") or ""
+    style = first.get("style") if "style" in first else manifest.get("style")
+    provider_name = first.get("name") or manifest.get("provider") or "gemini"
+    model = first.get("model") or manifest.get("model") or ""
+    return str(voice), style, str(provider_name), str(model)
+
+
+def _record_text_result(
+    store: JobStore,
+    result: TextResult,
+    *,
+    provider_name: str,
+    model: str,
+    draft: str | None = None,
+) -> dict:
+    """Cộng cost text vào manifest + cost log; tuỳ chọn lưu draft vào intro."""
+    billed = result.cost.usd if result.cost else 0.0
+    attempt_cost = attempt_cost_usd(result.attempts, billed)
+    entries = make_attempt_entries(
+        result.attempts,
+        stage="text",
+        provider=provider_name,
+        model=model,
+        fallback_cost=billed,
+        fallback_request_id=result.request_id,
+    )
+
+    def apply(current: dict) -> dict:
+        cost = current.get("cost") or {}
+        current["cost"] = cost_breakdown(
+            tts=float(cost.get("tts") or 0.0),
+            asr=float(cost.get("asr") or 0.0),
+            text=float(cost.get("text") or 0.0) + billed,
+            attempt_tts=float(cost.get("attempt_tts") or 0.0),
+            attempt_asr=float(cost.get("attempt_asr") or 0.0),
+            attempt_text=float(cost.get("attempt_text") or 0.0) + attempt_cost,
+        )
+        current["cost_usd"] = current["cost"]["cost_usd"]
+        current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
+        if draft is not None:
+            intro = current.setdefault("intro", {})
+            intro["text"] = draft
+            intro["enabled"] = True
+        return current
+
+    updated = store.update(apply)
+    store.append_cost_log(entries)
+    return updated
+
+
+# ---------------------------------------------------------------- preview (0đ)
+
+
+def preview_poem(
+    poem: str,
+    *,
+    title: str = "",
+    author: str = "",
+    rhythm=None,
+    takes: int = 1,
+    capabilities=None,
+    price_info: dict | None = None,
+) -> dict:
+    """Preview **Văn bản đọc**/**Pause plan**/cost; không gọi provider."""
+    return build_preview(
+        poem,
+        title=title,
+        author=author,
+        rhythm=rhythm,
+        takes=takes,
+        capabilities=capabilities,
+        price_info=price_info,
+    )
+
+
+def job_preview(
+    job_dir: Path | str,
+    *,
+    poem: str | None = None,
+    title: str | None = None,
+    author: str | None = None,
+    rhythm=None,
+    takes: int | None = None,
+    capabilities=None,
+    price_info: dict | None = None,
+) -> dict:
+    """Preview cho Job đã có; fallback từ `poem.txt` và manifest."""
+    job_dir = Path(job_dir)
+    _, manifest = _read_manifest(job_dir)
+    poem_text = _resolve_poem(job_dir, poem)
+    if title is None:
+        title = manifest.get("title") or ""
+    if author is None:
+        author = manifest.get("author") or ""
+    if rhythm is None:
+        rhythm = manifest.get("rhythm")
+    if takes is None:
+        takes = (
+            manifest.get("takes_requested")
+            or len(manifest.get("takes") or [])
+            or 1
+        )
+    return build_preview(
+        poem_text,
+        title=title,
+        author=author,
+        rhythm=rhythm,
+        takes=takes,
+        capabilities=capabilities,
+        price_info=price_info,
+    )
+
+
+# ---------------------------------------------------------------- Dẫn thơ
+
+
+async def suggest_intro_draft(
+    text_provider, poem: str, *, title: str = "", author: str = ""
+) -> dict:
+    """Gợi ý draft **Dẫn thơ** (chỉ text provider, không TTS)."""
+    result = await suggest_intro(text_provider, poem, title=title, author=author)
+    billed = result.cost.usd if result.cost else 0.0
+    return {
+        "draft": result.text,
+        "cost_usd": billed,
+        "request_id": result.request_id,
+    }
+
+
+async def suggest_intro_for_job(
+    job_dir: Path | str,
+    text_provider,
+    *,
+    poem: str | None = None,
+    title: str | None = None,
+    author: str | None = None,
+) -> dict:
+    """Gợi ý Dẫn thơ cho Job rồi lưu draft + cost text vào manifest."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    # Gợi ý khi Job đang render có thể bị reset manifest giữa chừng; chỉ chạy khi idle.
+    _ensure_idle(manifest, job_dir)
+    poem_text = _resolve_poem(job_dir, poem)
+    if title is None:
+        title = manifest.get("title") or ""
+    if author is None:
+        author = manifest.get("author") or ""
+    provider_name, model = _provider_identity(text_provider)
+
+    try:
+        result = await suggest_intro(
+            text_provider, poem_text, title=title, author=author
+        )
+    except IntroSuggestionError as exc:
+        # Lời gọi đã bill: ghi cost text/attempt rồi vẫn báo lỗi cho caller.
+        if exc.result is not None:
+            _record_text_result(
+                store, exc.result, provider_name=provider_name, model=model
+            )
+        raise
+
+    billed = result.cost.usd if result.cost else 0.0
+    updated = _record_text_result(
+        store,
+        result,
+        provider_name=provider_name,
+        model=model,
+        draft=result.text,
+    )
+    return {"draft": result.text, "cost_usd": billed, "job": updated}
+
+
+def _drop_stale_final(store: JobStore, previous_index: int | None) -> dict:
+    """Bỏ Final cũ khi append làm Auto-pick đổi Take; tránh Final lệch selection."""
+
+    def apply(current: dict) -> dict:
+        if current.get("final") is None:
+            return current
+        if current.get("selected_take") == previous_index:
+            return current
+        current["final"] = None
+        current.setdefault("stages", {})["mix"] = new_stage("pending")
+        current["errors"] = [
+            error
+            for error in current.get("errors") or []
+            if error.get("stage") != "mix"
+        ]
+        return current
+
+    return store.update(apply)
+
+
+# ---------------------------------------------------------------- append Take
+
+
+async def append_takes(
+    job_dir: Path | str,
+    *,
+    tts_provider,
+    count: int,
+    cache=None,
+    concurrency: int = 2,
+    provider_name: str = "",
+    model: str = "",
+    asr_provider=None,
+    voice_entry: dict | None = None,
+    thresholds: dict | None = None,
+    run_nonce: str | None = None,
+) -> dict:
+    """Render thêm đúng `count` Take vào Job hiện tại; không làm lại phần đã xong."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+    if count < 1:
+        raise ControlsError("count phải >= 1 để render thêm Take.")
+
+    takes = manifest.get("takes") or []
+    if not takes:
+        raise ControlsError(
+            f"Job {job_dir} chưa có Take nào; hãy render Bài thơ trước."
+        )
+    speech_path = job_dir / "speech_text.txt"
+    if not speech_path.exists():
+        raise ControlsError(f"thiếu speech_text.txt trong Job: {speech_path}")
+    speech_text = speech_path.read_text(encoding="utf-8")
+
+    voice, style, inferred_name, inferred_model = _take_provider_context(manifest)
+    provider_name = provider_name or inferred_name
+    model = model or inferred_model
+    start_index = max(int(take.get("index", -1)) for take in takes) + 1
+    run_nonce = run_nonce or secrets.token_hex(8)
+
+    def begin(current: dict) -> dict:
+        current["state"] = "running"
+        return current
+
+    store.update(begin)
+
+    cost_log: list = []
+    try:
+        records = await render_takes(
+            tts_provider,
+            speech_text,
+            voice=voice,
+            style=style,
+            takes=count,
+            concurrency=concurrency,
+            cache=cache,
+            run_nonce=run_nonce,
+            provider_name=provider_name,
+            model=model,
+            cost_log=cost_log,
+            start_index=start_index,
+        )
+    except Exception:
+        # Attempt fail vẫn phải nằm trong cost log (spec §Cost meter).
+        store.append_cost_log(cost_log)
+
+        def restore(current: dict) -> dict:
+            current["state"] = infer_state(current)
+            return current
+
+        store.update(restore)
+        raise
+
+    new_takes: list[dict] = []
+    for record in records:
+        index = start_index + record.index
+        write_take_wav(job_dir, index, record)
+        new_takes.append(
+            take_manifest_entry(
+                record,
+                index=index,
+                provider_name=provider_name,
+                model=model,
+                voice=voice,
+                style=style,
+            )
+        )
+
+    def finish(current: dict) -> dict:
+        current["takes"] = (current.get("takes") or []) + new_takes
+        # SSE `done/total` của stage takes đọc `takes_requested`; append phải tăng nó.
+        current["takes_requested"] = max(
+            int(current.get("takes_requested") or 0), len(current["takes"])
+        )
+        cost = current.get("cost") or {}
+        current["cost"] = cost_breakdown(
+            tts=float(cost.get("tts") or 0.0)
+            + sum(take["cost_usd"] for take in new_takes),
+            asr=float(cost.get("asr") or 0.0),
+            text=float(cost.get("text") or 0.0),
+            attempt_tts=float(cost.get("attempt_tts") or 0.0)
+            + sum(take["attempt_cost_usd"] for take in new_takes),
+            attempt_asr=float(cost.get("attempt_asr") or 0.0),
+            attempt_text=float(cost.get("attempt_text") or 0.0),
+        )
+        current["cost_usd"] = current["cost"]["cost_usd"]
+        current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
+        current["state"] = infer_state(current)
+        return current
+
+    updated = store.update(finish)
+    selection_before = updated.get("selected_take")
+    store.append_cost_log(cost_log)
+
+    if asr_provider is not None:
+        was_override = updated.get("selected_mode") == "override"
+        override_index = updated.get("selected_take")
+        override_reason = updated.get("selected_reason", "")
+        await score_job(
+            job_dir,
+            asr_provider=asr_provider,
+            voice_entry=voice_entry or {},
+            thresholds=thresholds or {},
+        )
+        updated = store.read()
+        if (
+            was_override
+            and override_index is not None
+            and any(
+                int(take["index"]) == int(override_index)
+                for take in updated.get("takes") or []
+            )
+        ):
+            def reapply(current: dict) -> dict:
+                current["selected_take"] = int(override_index)
+                current["selected_mode"] = "override"
+                current["selected_reason"] = override_reason
+                for take in current.get("takes") or []:
+                    take["selected"] = (
+                        int(take["index"]) == int(override_index)
+                    )
+                return current
+
+            updated = store.update(reapply)
+
+    return _drop_stale_final(store, selection_before)
+
+
+# ---------------------------------------------------------------- select / remix
+
+
+async def select_take(
+    job_dir: Path | str,
+    *,
+    take_index: int,
+    preset: str | None = None,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> dict:
+    """Lưu lựa chọn Take (override) rồi remix từ cache; không gọi TTS."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+    take_index = int(take_index)
+    if take_index not in {int(take["index"]) for take in manifest.get("takes") or []}:
+        raise ControlsError(f"Job {job_dir} không có Take index {take_index}.")
+
+    mix_preset = preset or manifest.get("mix_preset")
+
+    def apply(current: dict) -> dict:
+        current["selected_take"] = take_index
+        current["selected_mode"] = "override"
+        current["selected_reason"] = f"người dùng chọn take {take_index + 1}"
+        # Preset đã remix phải sống sót để retry Dẫn thơ/append sau đó không quay về preset cũ.
+        if mix_preset is not None:
+            current["mix_preset"] = mix_preset
+        for take in current.get("takes") or []:
+            take["selected"] = int(take["index"]) == take_index
+        return current
+
+    # Lưu lựa chọn trước: mix lỗi vẫn phải giữ Take người dùng đã chọn.
+    store.update(apply)
+
+    try:
+        await asyncio.to_thread(
+            mix_job,
+            job_dir,
+            preset=mix_preset,
+            music_path=music_path,
+            take_index=take_index,
+            ffmpeg=ffmpeg,
+        )
+    except Exception:
+        # mix_job đã ghi stage mix failed + final=None; selection vẫn giữ nguyên.
+        pass
+    return store.read()
+
+
+async def retry_intro_and_mix(
+    job_dir: Path | str,
+    *,
+    tts_provider,
+    text: str | None = None,
+    preset: str | None = None,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> dict:
+    """Retry Dẫn thơ (không render lại Take) rồi resume mix."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+    if not manifest.get("takes"):
+        raise ControlsError(
+            f"Job {job_dir} chưa có Take nào; hãy render Bài thơ trước."
+        )
+    mix_preset = preset or manifest.get("mix_preset")
+    if preset is not None:
+        def remember_preset(current: dict) -> dict:
+            current["mix_preset"] = mix_preset
+            return current
+
+        store.update(remember_preset)
+
+    await retry_intro(job_dir, tts_provider=tts_provider, text=text)
+
+    updated = store.read()
+    if updated.get("takes"):
+        try:
+            await asyncio.to_thread(
+                mix_job,
+                job_dir,
+                preset=mix_preset,
+                music_path=music_path,
+                ffmpeg=ffmpeg,
+            )
+        except Exception:
+            # Lỗi mix đã ghi vào stage mix; Dẫn thơ/Take vẫn được giữ.
+            pass
+    return store.read()

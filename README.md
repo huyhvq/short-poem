@@ -2,7 +2,7 @@
 
 Biến một bài thơ ngắn tiếng Việt (4–8 **Dòng**) thành audio đọc chậm, trầm, có **Dẫn thơ**, nhiều **Take**, chấm điểm và mix nhạc nền.
 
-> Trạng thái: **M1/M2 done + Mix/Final** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick đã chạy thật; preview 0đ, **Dẫn thơ** (gợi ý/render/retry) và **Preset mix** + **Final** WAV/MP3 đã có. API/UI theo ticket còn lại trong `.scratch/short-poem/issues/`.
+> Trạng thái: **M1/M2 done + Mix/Final + API** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick đã chạy thật; preview 0đ, **Dẫn thơ** (gợi ý/render/retry), **Preset mix** + **Final** WAV/MP3 và console API (`pipeline.api`) đã có. UI còn lại trong `.scratch/short-poem/issues/`.
 
 ## Chạy bằng Docker
 
@@ -29,6 +29,7 @@ dc pipeline.intro render jobs/job-<id> --text "..." --fake
 dc pipeline.intro retry jobs/job-<id> --fake
 dc pipeline.mix jobs/job-<id> --preset san_khau
 dc pipeline.mix jobs/job-<id> --preset san_khau_kho
+dc pipeline.api                                  # console API, 127.0.0.1:8000
 ```
 
 > PowerShell: thay `--user "$(id -u):$(id -g)"` bằng ID của bạn, hoặc bỏ qua và chấp nhận file do root sở hữu.
@@ -110,6 +111,41 @@ dc pipeline.recent --json          # cho script/API
 
 Đọc `jobs/*/manifest.json`, sắp xếp theo `created_at` mới nhất. Manifest cũ/thiếu field được chuẩn hoá an toàn; manifest hỏng hiện một dòng `invalid` kèm lỗi rõ.
 
+### API local (render + SSE + điều khiển)
+
+```sh
+dc pipeline.api                 # uvicorn 127.0.0.1:8000, không auth
+dc pipeline.api --port 9000
+```
+
+Render và theo dõi tiến trình:
+
+```sh
+curl -sX POST localhost:8000/api/render -H 'content-type: application/json' -d '{
+  "poem": "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là ghét nhau",
+  "title": "Truyện Kiều", "author": "Nguyễn Du",
+  "takes": 3, "mix_preset": "san_khau_kho"
+}'
+curl -N localhost:8000/api/jobs/job-<id>/events      # SSE từng stage
+curl -s localhost:8000/api/jobs/job-<id>             # manifest + URL file
+```
+
+Preview 0đ và điều khiển:
+
+```sh
+curl -sX POST localhost:8000/api/preview -H 'content-type: application/json' \
+  -d '{"poem":"...","takes":3}'
+curl -sX POST localhost:8000/api/jobs/job-<id>/normalize-preview -H 'content-type: application/json' -d '{}'
+curl -sX POST localhost:8000/api/jobs/job-<id>/intro/suggest -H 'content-type: application/json' -d '{}'
+curl -sX POST localhost:8000/api/jobs/job-<id>/select -H 'content-type: application/json' \
+  -d '{"take_index":1,"mix_preset":"san_khau_kho"}'
+curl -sX POST localhost:8000/api/jobs/job-<id>/takes -H 'content-type: application/json' -d '{"count":2}'
+curl -sX POST localhost:8000/api/jobs/job-<id>/intro/retry -H 'content-type: application/json' \
+  -d '{"text":"Dẫn thơ mới."}'
+```
+
+Các endpoint còn lại: `GET /api/jobs` (Render gần đây), `GET /api/presets`, `GET /api/health`, `GET /api/jobs/{id}/files/{filename}`. Render chạy worker nền + SSE; append Take/select/retry Dẫn thơ trả manifest đồng bộ và trả 409 nếu Job đang render. Quyết định API ghi ở `docs/adr/0010-api-controls.md`.
+
 ### wslc (tuỳ chọn trên WSL)
 
 `wslc` (WSL Containers) dùng cú pháp Docker nhưng **chưa hỗ trợ Compose**; nếu dùng thì chạy trực tiếp:
@@ -132,12 +168,13 @@ python -m pipeline.preview poem.txt
 python -m pipeline.render poem.txt --takes 3 --fake
 python -m pipeline.intro suggest poem.txt --fake
 python -m pipeline.mix jobs/job-<id> --preset san_khau_kho
+python -m pipeline.api
 ```
 
 ## Tài liệu
 
 - `docs/spec.md` — spec hiện hành (source of truth)
 - `.scratch/short-poem/issues/` — ticket triển khai M2–M5 (blocked-by + acceptance criteria)
-- `docs/adr/` — quyết định kiến trúc (0001–0009)
+- `docs/adr/` — quyết định kiến trúc (0001–0010)
 - `GLOSSARY.md` — từ vựng domain
 - `docs/research/gemini-direct-api.md` — fact check Gemini API (verified 2026-11-29)
