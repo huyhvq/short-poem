@@ -62,6 +62,11 @@ def register_asr(name: str, factory: Callable[..., ASRProvider]) -> None:
     _ASR_FACTORIES[name] = factory
 
 
+def available_asr() -> list[str]:
+    """Tên các ASR provider đã đăng ký (dùng cho thông báo cấu hình)."""
+    return sorted(_ASR_FACTORIES)
+
+
 def make_asr(name: str, **kwargs) -> ASRProvider:
     try:
         factory = _ASR_FACTORIES[name]

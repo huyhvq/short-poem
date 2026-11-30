@@ -4,10 +4,19 @@ import numpy as np
 import pytest
 
 from pipeline.audio import pcm_to_wav_bytes
+from pipeline.config import Config
 from pipeline.fakes import FakeASRProvider, FakeTTSProvider
 from pipeline.render import run_job
+from pipeline.retry import ProviderHTTPError
 from pipeline.score import load_thresholds
-from pipeline.score_job import score_job
+from pipeline.score_job import (
+    ASRCapabilityError,
+    ASRConfigError,
+    build_asr_provider,
+    main,
+    score_job,
+)
+from pipeline.types import ASRCapabilities, AttemptRecord, Cost
 
 SR = 24000
 POEM = "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là ghét nhau"
@@ -55,7 +64,11 @@ def _make_job(tmp_path):
 
 async def test_score_job_writes_scores_and_selected(tmp_path):
     job = _make_job(tmp_path)
-    asr = FakeASRProvider(transcript=TRANSCRIPT)
+    words = [
+        {"text": "Trăm", "start": 0.0, "end": 0.4},
+        {"text": "năm", "start": 0.4, "end": 0.8},
+    ]
+    asr = FakeASRProvider(transcript=TRANSCRIPT, words=words)
     payload, scores = await score_job(
         job,
         asr_provider=asr,
@@ -80,7 +93,12 @@ async def test_score_job_writes_scores_and_selected(tmp_path):
     take = manifest["takes"][0]
     assert take["score"]["take_index"] == 0
     assert take["transcript"]["text"] == TRANSCRIPT
+    assert take["transcript"]["words"] == words
+    assert take["transcript"]["request_id"] == "fake-asr-1"
     assert take["transcript"]["cost"]["usd"] == pytest.approx(0.001)
+    assert take["asr_status"] == "ok"
+    assert take["asr_cost_usd"] == pytest.approx(0.001)
+    assert take["asr_attempt_cost_usd"] == pytest.approx(0.001)
     assert take["selected"] is True
     assert manifest["cost"]["asr"] == pytest.approx(0.001)
     assert manifest["cost"]["tts"] == 0.0
@@ -150,6 +168,10 @@ async def test_score_job_reuses_transcript(tmp_path):
     manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["cost"]["asr"] == pytest.approx(0.001)
     assert manifest["asr_cost_usd"] == pytest.approx(0.001)
+    take = manifest["takes"][0]
+    assert take["asr_status"] == "ok"
+    assert take["asr_cost_usd"] == pytest.approx(0.001)
+    assert take["asr_attempt_cost_usd"] == 0.0  # lần chấm này không gọi ASR lại
 
 
 async def test_score_job_cost_log_records_asr_attempts(tmp_path):
@@ -234,3 +256,82 @@ async def test_score_job_unscored_when_asr_fails(tmp_path):
     manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["selected_mode"] == "best_effort"
     assert manifest["takes"][0]["score"]["unscored"] is True
+    assert manifest["takes"][0]["transcript"] is None
+    assert manifest["takes"][0]["asr_status"] == "unscored"
+    assert manifest["takes"][0]["asr_cost_usd"] == 0.0
+    assert manifest["takes"][0]["asr_attempt_cost_usd"] == 0.0
+
+
+async def test_score_job_keeps_failed_asr_attempt_cost(tmp_path):
+    job = _make_job(tmp_path)
+    failure = ProviderHTTPError(
+        429,
+        "quota",
+        attempts=[
+            AttemptRecord(
+                attempt=0,
+                status=429,
+                cost=Cost(usd=0.0005, source="estimated-from-usage"),
+                error="quota",
+            )
+        ],
+    )
+    asr = FakeASRProvider(fail_on={1: failure})
+
+    await score_job(
+        job,
+        asr_provider=asr,
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+    )
+
+    take = json.loads((job / "manifest.json").read_text(encoding="utf-8"))["takes"][0]
+    assert take["asr_status"] == "unscored"
+    assert take["asr_cost_usd"] == 0.0  # không có transcript thành công
+    assert take["asr_attempt_cost_usd"] == pytest.approx(0.0005)
+
+
+def test_build_asr_provider_unknown_name_is_friendly_config_error():
+    with pytest.raises(ASRConfigError) as exc_info:
+        build_asr_provider(Config(asr_provider="xyz"))
+
+    message = str(exc_info.value)
+    assert 'ASR provider "xyz" chưa hỗ trợ' in message
+    assert "gemini" in message
+
+
+def test_main_exits_cleanly_for_unknown_asr_provider(monkeypatch, capsys):
+    monkeypatch.setenv("ASR_PROVIDER", "xyz")
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["job"])
+
+    assert 'ASR provider "xyz" chưa hỗ trợ' in str(exc_info.value)
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.out + captured.err
+
+
+async def test_score_job_fails_fast_when_asr_lacks_word_timestamps(tmp_path):
+    job = _make_job(tmp_path)
+    asr = FakeASRProvider(transcript=TRANSCRIPT)
+    asr.capabilities = ASRCapabilities(
+        supports_word_timestamps=False,
+        languages=("vi-VN",),
+    )
+
+    with pytest.raises(ASRCapabilityError, match="word timestamps"):
+        await score_job(
+            job,
+            asr_provider=asr,
+            voice_entry={"f0_band": [150, 260]},
+            thresholds=load_thresholds(),
+            compute_lufs=False,
+        )
+
+    assert asr.calls == []  # fail-fast trước khi tốn tiền gọi ASR
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["takes"]
+    assert manifest["stages"]["score"]["status"] == "failed"
+    assert "word timestamps" in manifest["stages"]["score"]["error"]
+    assert any(error["stage"] == "score" for error in manifest["errors"])

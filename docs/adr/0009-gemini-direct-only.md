@@ -14,6 +14,6 @@ Interface adapter (`TTSProvider`/`ASRProvider`/`TextProvider`, ADR-0008) vẫn g
 
 - `.env` chỉ cần `GEMINI_API_KEY`; không có `OPENROUTER_API_KEY`.
 - Cost meter tính từ `usageMetadata` × bảng giá trong `presets/providers.yaml`, `source: "estimated-from-usage"`; provider không trả USD.
-- Retry đọc `retryDelay` trong body 429, clamp 1–8 giây, tối đa 2 lần.
+- Retry đọc `retryDelay` trong body 429, clamp 1–8 giây và tối đa 2 lần; quota ngày hoặc `retryDelay` > 8 giây thì fail-fast.
 - Rủi ro: giọng nữ Bắc `vi-VN` chưa được docs công khai xác nhận; audition trước M1 là cổng quyết định, Voice design là fallback.
 - Kiểm chứng: xem "Definition of done — Gemini direct" trong `docs/spec.md`.

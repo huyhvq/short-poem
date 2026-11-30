@@ -25,7 +25,7 @@ from .jobstore import (
     stage_running,
 )
 from .loudness import measure_lufs
-from .provider import make_asr
+from .provider import available_asr, make_asr
 from .score import ScoreContext, auto_pick, load_thresholds, score_take
 from .types import (
     AudioResult,
@@ -35,6 +35,37 @@ from .types import (
     TranscriptResult,
     make_cost_log_entry,
 )
+
+
+class ASRConfigError(RuntimeError):
+    """Cấu hình ASR không hợp lệ; main thoát gọn, không in traceback."""
+
+
+class ASRCapabilityError(RuntimeError):
+    """ASR provider thiếu capability Score cần (ví dụ word timestamps)."""
+
+
+def _provider_label(asr_provider) -> str:
+    for attr in ("name", "model"):
+        value = getattr(asr_provider, attr, "")
+        if value:
+            return str(value)
+    return type(asr_provider).__name__
+
+
+def require_score_capabilities(asr_provider, pause_plan: list[PauseEvent]) -> None:
+    """Fail-fast khi Score cần word timestamps mà ASR provider không có."""
+    has_boundaries = any(
+        event.kind in ("nghi_dong", "nghi_kho") for event in pause_plan
+    )
+    capabilities = getattr(asr_provider, "capabilities", None)
+    supports_words = bool(getattr(capabilities, "supports_word_timestamps", False))
+    if has_boundaries and not supports_words:
+        raise ASRCapabilityError(
+            f"ASR provider {_provider_label(asr_provider)!r} không hỗ trợ word timestamps; "
+            "Score cần word timestamps cho pause repair vì Pause plan có Nghỉ dòng/Nghỉ khổ. "
+            "Dùng ASR provider hỗ trợ word timestamps."
+        )
 
 
 async def score_job(
@@ -119,6 +150,7 @@ async def _score_job_impl(
         pause_plan=[PauseEvent(**item) for item in plan_raw],
         syllable_counts=manifest.get("syllable_counts") or [],
     )
+    require_score_capabilities(asr_provider, context.pause_plan)
     asr_dir = job_dir / "asr"
     asr_dir.mkdir(parents=True, exist_ok=True)
 
@@ -185,6 +217,14 @@ async def _score_job_impl(
         asr_cost_by_take[index] = attributed
         asr_billed_by_take[index] = billed
         asr_attempt_cost_by_take[index] = attempt_cost
+
+        if transcript is not None:
+            asr_status = "ok"
+        elif asr_error:
+            # ASR lỗi -> Take Unscored, Job vẫn giữ Take.
+            asr_status = "unscored"
+        else:
+            asr_status = "error"
 
         if reused:
             cost_log.append(
@@ -268,6 +308,9 @@ async def _score_job_impl(
         take_updates[index] = {
             "transcript": transcript_payload,
             "score": asdict(score),
+            "asr_status": asr_status,
+            "asr_cost_usd": attributed,
+            "asr_attempt_cost_usd": attempt_cost,
         }
 
     selected = auto_pick(scores)
@@ -332,14 +375,30 @@ async def _score_job_impl(
     return payload, scores
 
 
+def _supported_asr_names() -> list[str]:
+    names = [name for name in available_asr() if name != "fake"]
+    return names or ["gemini"]
+
+
 def build_asr_provider(config: Config, *, fake: bool = False):
     if fake:
+        from . import fakes  # noqa: F401  (đăng ký provider "fake")
+
         return make_asr("fake")
     name = config.asr_provider
-    if name == "gemini":
-        model = config.asr_model
-        if not model.startswith("models/"):
-            model = f"models/{model}"
+    if name != "gemini":
+        supported = ", ".join(_supported_asr_names())
+        raise ASRConfigError(
+            f'ASR provider "{name}" chưa hỗ trợ. Hiện có: {supported}.'
+        )
+    model = (config.asr_model or "").strip()
+    if not model:
+        raise ASRConfigError(
+            "ASR_MODEL chưa set; set ASR_MODEL trong .env hoặc biến môi trường."
+        )
+    if not model.startswith("models/"):
+        model = f"models/{model}"
+    try:
         return make_asr(
             "gemini",
             api_key=config.gemini_api_key,
@@ -347,7 +406,8 @@ def build_asr_provider(config: Config, *, fake: bool = False):
             base_url=config.gemini_base_url(),
             pricing=config.gemini_pricing("asr"),
         )
-    raise KeyError(f"ASR provider chưa hỗ trợ: {name!r}")
+    except KeyError as exc:  # pragma: no cover - "gemini" luôn được đăng ký khi import
+        raise ASRConfigError(str(exc)) from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -362,6 +422,8 @@ def main(argv: list[str] | None = None) -> int:
     config = Config.load()
     try:
         asr_provider = build_asr_provider(config, fake=args.fake_asr)
+    except ASRConfigError as exc:
+        sys.exit(str(exc))
     except ValueError as exc:
         sys.exit(f"Không tạo được ASR provider: {exc}. Set GEMINI_API_KEY trong .env hoặc biến môi trường.")
 

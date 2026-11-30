@@ -158,6 +158,13 @@ def _normalize_stage(raw: Any) -> dict[str, Any]:
     return stage
 
 
+def _as_float(value: Any, fallback: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(fallback)
+
+
 def _normalize_take(
     raw: Any,
     index: int,
@@ -193,10 +200,44 @@ def _normalize_take(
     take.setdefault("cached", provider["cached"])
     take.setdefault("request_id", provider["request_id"])
     take.setdefault("attempts", [])
-    take.setdefault("transcript", None)
+    transcript = take.get("transcript")
+    if not isinstance(transcript, dict):
+        transcript = None
+        take["transcript"] = None
     take.setdefault("score", None)
     take.setdefault("cost_usd", 0.0)
     take.setdefault("attempt_cost_usd", take.get("cost_usd", 0.0))
+
+    # ASR trên Take: transcript đi kèm status/cost để UI và lần chấm sau không phải suy đoán.
+    # Take chưa chấm (chưa gọi ASR) không được gắn "unscored" oan.
+    status = take.get("asr_status")
+    if status not in ("ok", "unscored", "error"):
+        status = "ok" if transcript else None
+        score = take.get("score")
+        if (
+            status is None
+            and isinstance(score, dict)
+            and score.get("unscored")
+        ):
+            status = "unscored"
+    if status is None:
+        take.pop("asr_status", None)
+    else:
+        take["asr_status"] = status
+
+    transcript_cost = (transcript or {}).get("cost")
+    transcript_usd = (
+        _as_float(transcript_cost.get("usd"), 0.0)
+        if isinstance(transcript_cost, dict)
+        else 0.0
+    )
+    take["asr_cost_usd"] = _as_float(
+        take.get("asr_cost_usd", transcript_usd), transcript_usd
+    )
+    take["asr_attempt_cost_usd"] = _as_float(
+        take.get("asr_attempt_cost_usd", 0.0), 0.0
+    )
+
     take["selected"] = bool(take.get("selected", False))
     return take
 
@@ -210,11 +251,7 @@ def _normalize_cost(
     cost = dict(raw) if isinstance(raw, dict) else {}
 
     def pick(name: str, fallback: float) -> float:
-        value = cost.get(name, fallback)
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return float(fallback)
+        return _as_float(cost.get(name, fallback), fallback)
 
     tts_fallback = manifest.get("cost_usd")
     if tts_fallback is None:

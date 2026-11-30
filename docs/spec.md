@@ -120,7 +120,7 @@ Mọi truy cập model đi qua adapter `TTSProvider`, `ASRProvider`, `TextProvid
 - `run_nonce` mới mỗi lần render; "render lại" tạo candidate mới; đổi take/mix đọc cache.
 - Cache lưu PCM canonical 24 kHz mono; WAV/MP3 chỉ là export.
 - Cache không evict ở MVP; có lệnh dọn tay sau.
-- Mỗi **Take** lưu request metadata, audio, ASR transcript (nếu có) và score để không chấm lại.
+- Mỗi **Take** lưu request metadata, audio, ASR transcript (text/words/request id/cost), `asr_status` (`ok`/`unscored`/`error`), `asr_cost_usd`, `asr_attempt_cost_usd` và score để không chấm lại.
 - Đổi **Provider**/model tạo namespace cache mới; không tái sử dụng audio của provider khác.
 
 ### Score

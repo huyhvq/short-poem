@@ -133,3 +133,80 @@ async def test_transcribe_fail_fast_on_403():
         await _provider(handler).transcribe(bytes(1000), SAMPLE_RATE)
     assert exc_info.value.status == 403
     assert calls["n"] == 1
+
+
+async def test_transcribe_retries_short_429_then_succeeds():
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "rate limit",
+                        "details": [{"retryDelay": "2s"}],
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"steps": [{"content": [{"text": "trăm năm", "annotations": []}]}]},
+        )
+
+    result = await _provider(handler).transcribe(bytes(1000), SAMPLE_RATE)
+
+    assert calls["n"] == 2
+    assert result.text == "trăm năm"
+    assert [attempt.status for attempt in result.attempts] == [429, 200]
+    assert result.attempts[0].retry_delay_s == pytest.approx(2.0)
+
+
+async def test_transcribe_fail_fast_on_daily_quota_429():
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Quota exceeded for quota metric 'Generate requests per day'.",
+                }
+            },
+        )
+
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        await _provider(handler).transcribe(bytes(1000), SAMPLE_RATE)
+
+    assert exc_info.value.status == 429
+    assert "per day" in str(exc_info.value).lower()
+    assert calls["n"] == 1
+
+
+async def test_transcribe_fail_fast_on_429_with_long_retry_delay():
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{"retryDelay": "60s"}],
+                }
+            },
+        )
+
+    with pytest.raises(ProviderHTTPError) as exc_info:
+        await _provider(handler).transcribe(bytes(1000), SAMPLE_RATE)
+
+    assert exc_info.value.status == 429
+    assert calls["n"] == 1

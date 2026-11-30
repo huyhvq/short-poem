@@ -147,6 +147,9 @@ def test_legacy_manifest_is_normalized(tmp_path):
     assert manifest["takes"][0]["provider"]["name"] == "gemini"
     assert manifest["takes"][0]["provider"]["request_id"] == "req-1"
     assert manifest["takes"][0]["transcript"] is None
+    assert "asr_status" not in manifest["takes"][0]  # chưa chấm, không phải ASR lỗi
+    assert manifest["takes"][0]["asr_cost_usd"] == 0.0
+    assert manifest["takes"][0]["asr_attempt_cost_usd"] == 0.0
     assert manifest["takes"][0]["score"] is None
     assert manifest["takes"][0]["selected"] is False
     assert manifest["cost"]["tts"] == pytest.approx(0.003)
@@ -158,6 +161,37 @@ def test_legacy_manifest_is_normalized(tmp_path):
     assert manifest["final"] is None
     # Unknown/legacy fields are preserved.
     assert manifest["run_nonce"] == "nonce"
+
+
+def test_legacy_take_with_transcript_gets_asr_status_and_cost(tmp_path):
+    job_dir = tmp_path / "job-asr"
+    job_dir.mkdir()
+    raw = _legacy_manifest()
+    raw["takes"][0]["transcript"] = {
+        "text": "trăm năm",
+        "words": [],
+        "cost": {"usd": 0.002, "source": "estimated-from-usage"},
+        "request_id": "asr-1",
+    }
+    (job_dir / "manifest.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    take = JobStore(job_dir).read()["takes"][0]
+
+    assert take["asr_status"] == "ok"
+    assert take["asr_cost_usd"] == pytest.approx(0.002)
+    assert take["asr_attempt_cost_usd"] == 0.0  # không suy ra chi phí lần chấm cũ
+
+
+def test_legacy_unscored_take_gets_asr_status_unscored(tmp_path):
+    job_dir = tmp_path / "job-asr-failed"
+    job_dir.mkdir()
+    raw = _legacy_manifest()
+    raw["takes"][0]["score"] = {"unscored": True}
+    (job_dir / "manifest.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    take = JobStore(job_dir).read()["takes"][0]
+
+    assert take["asr_status"] == "unscored"
 
 
 def test_legacy_manifest_intro_failure_infers_failed_state(tmp_path):
