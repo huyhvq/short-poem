@@ -6,7 +6,7 @@ import pytest
 
 from pipeline.audio import pcm_to_wav_bytes
 from pipeline.cache import TTSCache
-from pipeline.fakes import FakeTextProvider, FakeTTSProvider
+from pipeline.fakes import FakeTTSProvider
 from pipeline.render import main, provider_error_message, run_job
 from pipeline.tts import GeminiTTSProvider, ProviderHTTPError
 
@@ -313,6 +313,36 @@ def test_cli_main_fake(tmp_path):
     assert len(manifest["takes"]) == 2
 
 
+def test_cli_main_fake_renders_intro_from_text(tmp_path):
+    poem = tmp_path / "poem.txt"
+    poem.write_text(LUC_BAT, encoding="utf-8")
+    out = tmp_path / "jobs"
+
+    rc = main(
+        [
+            str(poem),
+            "--fake",
+            "--takes",
+            "1",
+            "--out",
+            str(out),
+            "--cache",
+            str(tmp_path / "cache"),
+            "--intro-text",
+            "Dẫn thơ đã sửa.",
+        ]
+    )
+
+    assert rc == 0
+    job = next(out.glob("job-*"))
+    manifest = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["intro"]["enabled"] is True
+    assert manifest["intro"]["text"] == "Dẫn thơ đã sửa."
+    assert (job / "intro.wav").exists()
+    assert manifest["stages"]["intro"]["status"] == "done"
+    assert manifest["state"] == "done"
+
+
 def _intro_kwargs(tmp_path, **overrides):
     fake = overrides.pop("fake", FakeTTSProvider(duration_s=2.0, cost_usd=0.001))
     kwargs = dict(
@@ -362,41 +392,11 @@ async def test_run_job_renders_edited_intro_with_same_voice_and_style(tmp_path):
     assert entries[0]["status"] == 200
 
 
-async def test_run_job_suggests_intro_and_charges_text_cost(tmp_path):
-    text_provider = FakeTextProvider(text="Dẫn thơ gợi ý.", cost_usd=0.0001)
-    fake, kwargs = _intro_kwargs(
-        tmp_path,
-        intro_enabled=True,
-        intro_text=None,
-        intro_suggest=True,
-        text_provider=text_provider,
-    )
-
-    manifest, _ = await run_job(LUC_BAT, **kwargs)
-
-    assert len(text_provider.calls) == 1
-    assert fake.calls[0][0] == "Dẫn thơ gợi ý."
-    assert manifest["intro"]["text"] == "Dẫn thơ gợi ý."
-    assert manifest["cost"]["text"] == pytest.approx(0.0001)
-    assert manifest["cost"]["tts"] == pytest.approx(0.002)
-    assert manifest["cost"]["total"] == pytest.approx(0.0021)
-
-    entries = [
-        json.loads(line)
-        for line in (tmp_path / "job" / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
-    ]
-    assert [entry["stage"] for entry in entries] == ["text", "tts", "tts"]
-
-
 async def test_run_job_intro_disabled_makes_no_intro_calls(tmp_path):
-    text_provider = FakeTextProvider()
-    fake, kwargs = _intro_kwargs(
-        tmp_path, intro_enabled=False, text_provider=text_provider
-    )
+    fake, kwargs = _intro_kwargs(tmp_path, intro_enabled=False)
 
     manifest, _ = await run_job(LUC_BAT, **kwargs)
 
-    assert text_provider.calls == []
     assert len(fake.calls) == 1  # chỉ Take, không có intro
     assert manifest["stages"]["intro"]["status"] == "skipped"
     assert manifest["intro"]["enabled"] is False
@@ -425,14 +425,9 @@ async def test_run_job_intro_failure_keeps_takes_and_marks_job_failed(tmp_path):
     assert manifest["cost"]["tts"] == pytest.approx(0.001)
 
 
-async def test_run_job_suggestion_failure_still_renders_takes(tmp_path):
-    text_provider = FakeTextProvider(fail_on={1: ProviderHTTPError(500, "text boom")})
+async def test_run_job_intro_without_text_fails_but_keeps_takes(tmp_path):
     fake, kwargs = _intro_kwargs(
-        tmp_path,
-        intro_enabled=True,
-        intro_text=None,
-        intro_suggest=True,
-        text_provider=text_provider,
+        tmp_path, intro_enabled=True, intro_text=None
     )
 
     manifest, _ = await run_job(LUC_BAT, **kwargs)
@@ -441,12 +436,10 @@ async def test_run_job_suggestion_failure_still_renders_takes(tmp_path):
     assert len(manifest["takes"]) == 1
     assert manifest["state"] == "failed"
     assert manifest["stages"]["intro"]["status"] == "failed"
-    assert "text boom" in manifest["stages"]["intro"]["error"]
-    assert manifest["cost"]["text"] == 0.0
+    assert "chưa có nội dung" in manifest["stages"]["intro"]["error"]
 
     entries = [
         json.loads(line)
         for line in (tmp_path / "job" / "cost_log.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert [entry["stage"] for entry in entries] == ["text", "tts"]
-    assert entries[0]["status"] == 500
+    assert [entry["stage"] for entry in entries] == ["tts"]

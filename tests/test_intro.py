@@ -87,10 +87,16 @@ async def test_suggest_intro_calls_only_text_provider_and_normalizes():
 
 
 async def test_suggest_intro_rejects_model_that_breaks_constraints():
-    text_provider = FakeTextProvider(text=" ".join(["từ"] * 40) + ".")
+    text_provider = FakeTextProvider(
+        text=" ".join(["từ"] * 40) + ".", cost_usd=0.0002
+    )
 
-    with pytest.raises(IntroSuggestionError):
+    with pytest.raises(IntroSuggestionError) as exc_info:
         await suggest_intro(text_provider, POEM)
+
+    # Draft bị từ chối nhưng lời gọi đã bill; giữ result để caller ghi cost.
+    assert exc_info.value.result is not None
+    assert exc_info.value.result.cost.usd == pytest.approx(0.0002)
 
 
 async def test_render_intro_uses_edited_text_and_same_voice_style():
@@ -221,6 +227,38 @@ async def test_retry_intro_failure_records_error_and_keeps_state_failed(tmp_path
     assert manifest["stages"]["intro"]["status"] == "failed"
     assert any(error["stage"] == "intro" for error in manifest["errors"])
     assert manifest["takes"]
+
+
+async def test_retry_intro_failure_aggregates_attempt_cost(tmp_path):
+    await _make_fake_job(tmp_path)
+    job_dir = tmp_path / "job"
+    store = JobStore(job_dir)
+    before = store.read()
+
+    from pipeline.retry import ProviderHTTPError
+    from pipeline.types import AttemptRecord, Cost
+
+    failed_attempts = [
+        AttemptRecord(
+            attempt=0,
+            status=500,
+            error="boom",
+            cost=Cost(usd=0.0007, source="estimated-from-usage"),
+        )
+    ]
+    tts = FakeTTSProvider(
+        fail_on={1: ProviderHTTPError(500, "boom", attempts=failed_attempts)}
+    )
+
+    with pytest.raises(ProviderHTTPError):
+        await retry_intro(job_dir, tts_provider=tts)
+
+    after = store.read()
+    assert after["cost"]["attempt_tts"] == pytest.approx(
+        before["cost"]["attempt_tts"] + 0.0007
+    )
+    # Không có lần TTS thành công nên cost billed của Job không đổi.
+    assert after["cost"]["tts"] == pytest.approx(before["cost"]["tts"])
 
 
 def test_cli_suggest_fake_prints_draft(tmp_path, capsys):

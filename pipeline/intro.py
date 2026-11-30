@@ -31,7 +31,12 @@ from .jobstore import (
 from .provider import TextProvider, TTSProvider
 from .retry import ProviderHTTPError
 from .text import TextConfigError, build_text_provider
-from .types import CostLogEntry, TextResult, make_cost_log_entry
+from .types import (
+    CostLogEntry,
+    TextResult,
+    attempt_cost_usd,
+    make_attempt_entries,
+)
 
 MAX_INTRO_WORDS = 35
 MIN_INTRO_SENTENCES = 1
@@ -55,7 +60,14 @@ _SENTENCE_RE = re.compile(r"[.!?…]+")
 
 
 class IntroSuggestionError(RuntimeError):
-    """Model trả draft Dẫn thơ vi phạm ràng buộc (độ dài/câu)."""
+    """Model trả draft Dẫn thơ vi phạm ràng buộc (độ dài/câu).
+
+    `result` giữ kết quả text đã bill để caller vẫn báo được cost dù draft bị từ chối.
+    """
+
+    def __init__(self, message: str, *, result: TextResult | None = None):
+        super().__init__(message)
+        self.result = result
 
 
 class IntroJobError(RuntimeError):
@@ -128,7 +140,12 @@ async def suggest_intro(
     """Gọi duy nhất TextProvider; normalize + validate draft, không render/TTS."""
     prompt = build_intro_prompt(poem, title=title, author=author)
     result = await text_provider.complete(prompt, **options)
-    return replace(result, text=validate_intro(result.text))
+    try:
+        normalized = validate_intro(result.text)
+    except IntroSuggestionError as exc:
+        # Lời gọi đã được bill: giữ result để CLI/API vẫn ghi nhận cost.
+        raise IntroSuggestionError(str(exc), result=result) from None
+    return replace(result, text=normalized)
 
 
 async def render_intro(
@@ -183,54 +200,6 @@ def join_intro_and_poem(
         )
         + bytes(poem_pcm)
     )
-
-
-def _attempt_cost(attempts, billed: float) -> float:
-    total = sum(
-        attempt.cost.usd for attempt in attempts if attempt.cost is not None
-    )
-    return total if attempts else billed
-
-
-def _attempt_entries(
-    attempts,
-    *,
-    provider: str,
-    model: str,
-    voice: str,
-    fallback_cost: float = 0.0,
-    fallback_request_id: str = "",
-    error: str = "",
-) -> list[CostLogEntry]:
-    if attempts:
-        return [
-            make_cost_log_entry(
-                stage="tts",
-                provider=provider,
-                model=model,
-                voice=voice,
-                attempt=attempt.attempt,
-                status=attempt.status,
-                request_id=attempt.request_id,
-                cost=attempt.cost,
-                error=attempt.error,
-                usage=attempt.usage,
-            )
-            for attempt in attempts
-        ]
-    return [
-        make_cost_log_entry(
-            stage="tts",
-            provider=provider,
-            model=model,
-            voice=voice,
-            attempt=0,
-            status=0 if error else 200,
-            request_id=fallback_request_id,
-            cost_usd=fallback_cost,
-            error=error,
-        )
-    ]
 
 
 def _job_intro_context(manifest: dict, voice: str | None, style: str | None):
@@ -302,8 +271,10 @@ async def retry_intro(
         )
     except Exception as exc:
         attempts = list(getattr(exc, "attempts", []) or [])
-        attempt_entries = _attempt_entries(
+        failed_attempt_cost = attempt_cost_usd(attempts, 0.0)
+        attempt_entries = make_attempt_entries(
             attempts,
+            stage="tts",
             provider=provider_name,
             model=model,
             voice=voice,
@@ -314,6 +285,18 @@ async def retry_intro(
         def fail_intro(current: dict) -> dict:
             stage_finished(current, "intro", error=str(exc))
             record_error(current, "intro", exc)
+            cost = current.get("cost") or {}
+            current["cost"] = cost_breakdown(
+                tts=float(cost.get("tts") or 0.0),
+                asr=float(cost.get("asr") or 0.0),
+                text=float(cost.get("text") or 0.0),
+                attempt_tts=float(cost.get("attempt_tts") or 0.0)
+                + failed_attempt_cost,
+                attempt_asr=float(cost.get("attempt_asr") or 0.0),
+                attempt_text=float(cost.get("attempt_text") or 0.0),
+            )
+            current["cost_usd"] = current["cost"]["cost_usd"]
+            current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
             current["state"] = _state_from_stages(current)
             return current
 
@@ -326,9 +309,10 @@ async def retry_intro(
     (job_dir / "intro.wav").write_bytes(wav)
 
     billed = result.cost.usd
-    attempt_cost = _attempt_cost(result.attempts, billed)
-    attempt_entries = _attempt_entries(
+    attempt_cost = attempt_cost_usd(result.attempts, billed)
+    attempt_entries = make_attempt_entries(
         result.attempts,
+        stage="tts",
         provider=provider_name,
         model=model,
         voice=voice,
@@ -435,7 +419,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         except IntroSuggestionError as exc:
-            sys.exit(f"Dẫn thơ không hợp lệ: {exc}")
+            cost = (
+                exc.result.cost.usd
+                if exc.result is not None and exc.result.cost is not None
+                else 0.0
+            )
+            sys.exit(f"Dẫn thơ không hợp lệ: {exc}\ncost_usd={cost:.6f}")
         except ProviderHTTPError as exc:
             sys.exit(f"Provider error {exc.status}: {exc}")
         print(result.text)

@@ -69,11 +69,20 @@ def _add_final_punctuation(text: str) -> str:
 
 
 def apply_respell(text: str, mapping: dict[str, str] | None) -> str:
-    """Đổi cách viết một Từ trong Văn bản đọc (không đổi Văn bản gốc). Map rỗng ở Phase 1."""
+    """Đổi cách viết một Từ trong Văn bản đọc (không đổi Văn bản gốc). Map rỗng ở Phase 1.
+
+    Không phân biệt hoa/thường để **Respell** vẫn khớp Từ ở cuối **Dòng** — chỗ đã
+    được viết HOA làm **Nhấn**. Chạy trước bước Nhấn để không làm mất Nhấn.
+    """
     if not mapping:
         return text
     for source in sorted(mapping, key=len, reverse=True):
-        text = re.sub(rf"(?<!\w){re.escape(source)}(?!\w)", mapping[source], text)
+        text = re.sub(
+            rf"(?<!\w){re.escape(source)}(?!\w)",
+            lambda _m, target=mapping[source]: target,
+            text,
+            flags=re.IGNORECASE,
+        )
     return text
 
 
@@ -236,7 +245,7 @@ def normalize(
         is_last = i == n - 1
         is_stanza_end = (not is_last) and (i + 1 < n and lines[i + 1][1] != stz)
         out, emphasized = _process_line(
-            s,
+            apply_respell(s, respell_map),
             meter=meter,
             line_index=i,
             is_last_line=is_last,
@@ -251,7 +260,7 @@ def normalize(
         line_infos.append(LineInfo(original=s, syllables=counts[i], stanza_index=stz))
         emphasis_resolved.append(EmphasisSpan(i, emphasized))
 
-    speech_text = apply_respell(" ".join(out_lines), respell_map)
+    speech_text = " ".join(out_lines)
     total_syll = sum(counts)
     est = total_syll * ESTIMATED_SECONDS_PER_SYLLABLE + sum(p.target_seconds for p in pause_plan)
 

@@ -86,6 +86,15 @@ def test_apply_respell_and_normalize():
     assert "ĐT" not in result.speech_text
 
 
+def test_respell_matches_line_final_emphasis_word():
+    """Respell chạy trước Nhấn nên Từ cuối Dòng (chỗ gieo vần) vẫn được thay."""
+    poem = "Trăm năm trong cõi Kiều"
+    result = normalize(poem, respell_map={"Kiều": "Kiêu"})
+    assert result.speech_text.endswith("cõi KIÊU.")
+    assert "KIỀU" not in result.speech_text
+    assert result.original_text == poem
+
+
 def test_missing_angle_tags_fails():
     class NoTags:
         supports_angle_tags = False

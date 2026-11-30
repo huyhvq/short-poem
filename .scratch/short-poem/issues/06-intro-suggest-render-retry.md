@@ -28,3 +28,17 @@
 - Mix chưa làm (ticket 07): retry chỉ đánh dấu intro `done`, không đụng stage mix và không tạo Final.
 
 Tests: `docker run --rm -v "$PWD:/app" -w /app --user "$(id -u):$(id -g)" short-poem:latest pytest` → **147 passed** (31 test mới: `tests/test_text.py`, `tests/test_intro.py`, 5 case intro trong `tests/test_render.py`). Không gọi mạng: `httpx.MockTransport` cho Gemini, fake provider cho orchestration.
+
+### 2026-11-30 — code review follow-up
+
+- Bỏ `intro_suggest`/`text_provider` khỏi `run_job`: gợi ý không còn tự render draft chưa được
+  người dùng sửa (đúng “Suggest không tự render”); luồng gợi ý vẫn tách riêng ở
+  `pipeline.intro suggest`.
+- `pipeline.render` thêm `--intro-text`/`--intro-file` để Job đầu tiên có thể render kèm **Dẫn
+  thơ**; không truyền text thì Dẫn thơ vẫn tắt như cũ.
+- Draft bị validation từ chối giờ giữ `TextResult` trên `IntroSuggestionError`; CLI vẫn báo
+  `cost_usd` của lời gọi đã bill thay vì mất cost.
+- Retry **Dẫn thơ** lỗi cộng cost **Attempt** vào `cost.attempt_tts` của manifest (trước chỉ nằm
+  trong `cost_log.jsonl`).
+- Ghép 0,9 giây vẫn là helper `join_intro_and_poem`; `Final`/mix áp dụng ở ticket 07.
+- Toàn bộ suite: **176 passed**.

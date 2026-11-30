@@ -45,3 +45,10 @@
   dấu câu, Khổ, Nhấn, Respell, warning, capability fail-fast, zero-network và cost. Toàn bộ suite
   `143 passed`.
 
+### 2026-11-30 — code review follow-up
+
+- **Respell** chạy trước bước **Nhấn** và không phân biệt hoa/thường, nên **Từ** cuối **Dòng**
+  (chỗ gieo vần, mặc định được viết HOA) vẫn được thay đúng thay vì bị bỏ qua. Thêm regression
+  test `test_respell_matches_line_final_emphasis_word`.
+- Toàn bộ suite sau khi tích hợp với ticket 06: **176 passed**.
+

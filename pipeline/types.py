@@ -221,3 +221,63 @@ def make_cost_log_entry(
         cached=cached,
         reused=reused,
     )
+
+
+def make_attempt_entries(
+    attempts,
+    *,
+    stage: str,
+    provider: str,
+    model: str,
+    voice: str = "",
+    take_index: int | None = None,
+    take_id: str = "",
+    fallback_cost: float = 0.0,
+    fallback_request_id: str = "",
+    error: str = "",
+) -> list[CostLogEntry]:
+    """Cost log cho mọi **Attempt**; dùng chung TTS/ASR/text (kể cả attempt fail)."""
+    attempts = list(attempts or [])
+    if attempts:
+        return [
+            make_cost_log_entry(
+                stage=stage,
+                provider=provider,
+                model=model,
+                voice=voice,
+                take_index=take_index,
+                take_id=take_id,
+                attempt=attempt.attempt,
+                status=attempt.status,
+                request_id=attempt.request_id,
+                cost=attempt.cost,
+                error=attempt.error,
+                usage=attempt.usage,
+            )
+            for attempt in attempts
+        ]
+    return [
+        make_cost_log_entry(
+            stage=stage,
+            provider=provider,
+            model=model,
+            voice=voice,
+            take_index=take_index,
+            take_id=take_id,
+            attempt=0,
+            status=0 if error else 200,
+            request_id=fallback_request_id,
+            cost_usd=fallback_cost,
+            error=error,
+        )
+    ]
+
+
+def attempt_cost_usd(attempts, billed: float = 0.0) -> float:
+    """Tổng cost của mọi Attempt; không có Attempt thì dùng cost đã bill của kết quả."""
+    attempts = list(attempts or [])
+    if not attempts:
+        return billed
+    return sum(
+        attempt.cost.usd for attempt in attempts if attempt.cost is not None
+    )

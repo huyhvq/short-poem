@@ -15,7 +15,7 @@ from . import fakes, tts  # noqa: F401  (đăng ký provider "fake", "gemini")
 from .audio import pcm_to_wav_bytes
 from .cache import TTSCache, take_id
 from .config import Config
-from .intro import IntroSuggestionError, render_intro, suggest_intro
+from .intro import IntroJobError, render_intro
 from .jobstore import (
     JobStore,
     cost_breakdown,
@@ -25,9 +25,15 @@ from .jobstore import (
     stage_running,
 )
 from .normalize import normalize
-from .provider import TextProvider, TTSProvider, make_tts
+from .provider import TTSProvider, make_tts
 from .tts import ProviderHTTPError
-from .types import CostLogEntry, TakeRecord, make_cost_log_entry
+from .types import (
+    CostLogEntry,
+    TakeRecord,
+    attempt_cost_usd,
+    make_attempt_entries,
+    make_cost_log_entry,
+)
 
 
 def provider_error_message(exc: ProviderHTTPError) -> str:
@@ -64,85 +70,6 @@ def build_provider(config: Config, *, fake: bool = False) -> TTSProvider:
     raise KeyError(f"TTS provider chưa hỗ trợ: {name!r}")
 
 
-def _tts_attempt_entries(
-    attempts,
-    *,
-    provider_name: str,
-    model: str,
-    voice: str,
-    take_index: int,
-    take_id: str,
-) -> list[CostLogEntry]:
-    return [
-        make_cost_log_entry(
-            stage="tts",
-            provider=provider_name,
-            model=model,
-            voice=voice,
-            take_index=take_index,
-            take_id=take_id,
-            attempt=attempt.attempt,
-            status=attempt.status,
-            request_id=attempt.request_id,
-            cost=attempt.cost,
-            error=attempt.error,
-            usage=attempt.usage,
-        )
-        for attempt in attempts
-    ]
-
-
-def _provider_attempt_entries(
-    attempts,
-    *,
-    stage: str,
-    provider: str,
-    model: str,
-    voice: str = "",
-    fallback_cost: float = 0.0,
-    fallback_request_id: str = "",
-    error: str = "",
-) -> list[CostLogEntry]:
-    """Cost log cho intro (stage tts/text) tách khỏi Take của Bài thơ."""
-    if attempts:
-        return [
-            make_cost_log_entry(
-                stage=stage,
-                provider=provider,
-                model=model,
-                voice=voice,
-                attempt=attempt.attempt,
-                status=attempt.status,
-                request_id=attempt.request_id,
-                cost=attempt.cost,
-                error=attempt.error,
-                usage=attempt.usage,
-            )
-            for attempt in attempts
-        ]
-    return [
-        make_cost_log_entry(
-            stage=stage,
-            provider=provider,
-            model=model,
-            voice=voice,
-            attempt=0,
-            status=0 if error else 200,
-            request_id=fallback_request_id,
-            cost_usd=fallback_cost,
-            error=error,
-        )
-    ]
-
-
-def _sum_attempt_cost(attempts, billed: float) -> float:
-    if not attempts:
-        return billed
-    return sum(
-        attempt.cost.usd for attempt in attempts if attempt.cost is not None
-    )
-
-
 async def render_takes(
     provider: TTSProvider,
     speech_text: str,
@@ -163,7 +90,8 @@ async def render_takes(
         async with sem:
             tid = take_id(provider_name, model, voice, style, speech_text, {}, index, run_nonce)
             common = {
-                "provider_name": provider_name,
+                "stage": "tts",
+                "provider": provider_name,
                 "model": model,
                 "voice": voice,
                 "take_index": index,
@@ -192,44 +120,22 @@ async def render_takes(
                 result = await provider.synthesize(speech_text, voice, style)
             except Exception as exc:
                 if cost_log is not None:
-                    attempts = getattr(exc, "attempts", [])
-                    if attempts:
-                        cost_log.extend(_tts_attempt_entries(attempts, **common))
-                    else:
-                        cost_log.append(
-                            make_cost_log_entry(
-                                stage="tts",
-                                provider=provider_name,
-                                model=model,
-                                voice=voice,
-                                take_index=index,
-                                take_id=tid,
-                                attempt=0,
-                                status=0,
-                                error=str(exc),
-                            )
-                        )
+                    attempts = getattr(exc, "attempts", []) or []
+                    cost_log.extend(
+                        make_attempt_entries(attempts, error=str(exc), **common)
+                    )
                 raise
             if cache is not None:
                 cache.put(tid, result)
             if cost_log is not None:
-                if result.attempts:
-                    cost_log.extend(_tts_attempt_entries(result.attempts, **common))
-                else:
-                    cost_log.append(
-                        make_cost_log_entry(
-                            stage="tts",
-                            provider=provider_name,
-                            model=model,
-                            voice=voice,
-                            take_index=index,
-                            take_id=tid,
-                            attempt=0,
-                            status=200,
-                            request_id=result.request_id,
-                            cost=result.cost,
-                        )
+                cost_log.extend(
+                    make_attempt_entries(
+                        result.attempts,
+                        fallback_cost=result.cost.usd,
+                        fallback_request_id=result.request_id,
+                        **common,
                     )
+                )
             return TakeRecord(index, tid, result, cached=False)
 
     results = await asyncio.gather(*(one(i) for i in range(takes)), return_exceptions=True)
@@ -246,65 +152,18 @@ async def _run_intro_stage(
     store: JobStore,
     job_dir: Path,
     tts_provider: TTSProvider,
-    text_provider: TextProvider | None,
-    poem_text: str,
-    title: str,
-    author: str,
     voice: str,
     style: str | None,
     provider_name: str,
     model: str,
-    intro_suggest: bool,
     intro_state: dict,
 ) -> None:
-    """Sinh Dẫn thơ (nếu bật); lỗi được ghi vào stage intro, không ném ra ngoài."""
+    """Sinh Dẫn thơ từ text người dùng đã sửa; lỗi ghi vào stage intro, không ném ra."""
     entries: list[CostLogEntry] = []
     text_value = intro_state["text"]
     try:
-        if intro_suggest:
-            if text_provider is None:
-                raise IntroSuggestionError(
-                    "thiếu text provider để gợi ý Dẫn thơ"
-                )
-            text_name = getattr(text_provider, "name", "") or "gemini"
-            text_model = getattr(text_provider, "model", "") or ""
-            try:
-                suggestion = await suggest_intro(
-                    text_provider, poem_text, title=title, author=author
-                )
-            except Exception as exc:  # noqa: BLE001 - ghi cost attempt rồi báo intro lỗi
-                attempts = list(getattr(exc, "attempts", []) or [])
-                entries.extend(
-                    _provider_attempt_entries(
-                        attempts,
-                        stage="text",
-                        provider=text_name,
-                        model=text_model,
-                        error=str(exc),
-                    )
-                )
-                intro_state["attempt_text"] += _sum_attempt_cost(attempts, 0.0)
-                intro_state["text"] = text_value
-                raise
-            text_value = suggestion.text
-            text_billed = suggestion.cost.usd if suggestion.cost else 0.0
-            text_attempt = _sum_attempt_cost(suggestion.attempts, text_billed)
-            intro_state["cost_text"] += text_billed
-            intro_state["attempt_text"] += text_attempt
-            entries.extend(
-                _provider_attempt_entries(
-                    suggestion.attempts,
-                    stage="text",
-                    provider=text_name,
-                    model=text_model,
-                    fallback_cost=text_billed,
-                    fallback_request_id=suggestion.request_id,
-                )
-            )
-
-        intro_state["text"] = text_value
         if not text_value:
-            raise IntroSuggestionError(
+            raise IntroJobError(
                 "Dẫn thơ bật nhưng chưa có nội dung; hãy gợi ý hoặc nhập text."
             )
         try:
@@ -314,7 +173,7 @@ async def _run_intro_stage(
         except Exception as exc:  # noqa: BLE001 - ghi cost attempt rồi báo intro lỗi
             attempts = list(getattr(exc, "attempts", []) or [])
             entries.extend(
-                _provider_attempt_entries(
+                make_attempt_entries(
                     attempts,
                     stage="tts",
                     provider=provider_name,
@@ -323,7 +182,7 @@ async def _run_intro_stage(
                     error=str(exc),
                 )
             )
-            intro_state["attempt_tts"] += _sum_attempt_cost(attempts, 0.0)
+            intro_state["attempt_tts"] += attempt_cost_usd(attempts, 0.0)
             raise
 
         (job_dir / "intro.wav").write_bytes(
@@ -332,11 +191,11 @@ async def _run_intro_stage(
             )
         )
         billed = audio.cost.usd
-        attempt_cost = _sum_attempt_cost(audio.attempts, billed)
+        attempt_cost = attempt_cost_usd(audio.attempts, billed)
         intro_state["cost_tts"] += billed
         intro_state["attempt_tts"] += attempt_cost
         entries.extend(
-            _provider_attempt_entries(
+            make_attempt_entries(
                 audio.attempts,
                 stage="tts",
                 provider=provider_name,
@@ -406,8 +265,6 @@ async def run_job(
     concurrency: int = 2,
     intro_enabled: bool = False,
     intro_text: str | None = None,
-    intro_suggest: bool = False,
-    text_provider: TextProvider | None = None,
 ):
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
@@ -473,23 +330,16 @@ async def run_job(
         "text": (intro_text or "").strip(),
         "cost_tts": 0.0,
         "attempt_tts": 0.0,
-        "cost_text": 0.0,
-        "attempt_text": 0.0,
     }
     if intro_enabled:
         await _run_intro_stage(
             store=store,
             job_dir=job_dir,
             tts_provider=provider,
-            text_provider=text_provider,
-            poem_text=poem_text,
-            title=title,
-            author=author,
             voice=voice,
             style=style,
             provider_name=provider_name,
             model=model,
-            intro_suggest=intro_suggest,
             intro_state=intro_state,
         )
 
@@ -579,9 +429,7 @@ async def run_job(
     attempt_cost = sum(take["attempt_cost_usd"] for take in takes_meta)
     cost = cost_breakdown(
         tts=total_cost + intro_state["cost_tts"],
-        text=intro_state["cost_text"],
         attempt_tts=attempt_cost + intro_state["attempt_tts"],
-        attempt_text=intro_state["attempt_text"],
     )
 
     def finish_takes(current: dict) -> dict:
@@ -612,12 +460,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--style", default=None)
     parser.add_argument("--takes", type=int, default=None)
     parser.add_argument("--fake", action="store_true", help="dùng FakeTTSProvider (không gọi mạng)")
+    intro_group = parser.add_mutually_exclusive_group()
+    intro_group.add_argument("--intro-text", default=None, help="Dẫn thơ đã sửa (bật Dẫn thơ)")
+    intro_group.add_argument("--intro-file", default=None, help="file chứa Dẫn thơ đã sửa")
     parser.add_argument("--out", default="jobs")
     parser.add_argument("--cache", default="cache")
     args = parser.parse_args(argv)
 
     config = Config.load()
     poem = Path(args.poem_file).read_text(encoding="utf-8")
+    intro_text = args.intro_text
+    if args.intro_file:
+        intro_text = Path(args.intro_file).read_text(encoding="utf-8")
     takes = args.takes if args.takes is not None else config.takes_default
     takes = max(1, min(takes, config.takes_max))
     voice = args.voice or config.voice_id()
@@ -660,6 +514,8 @@ def main(argv: list[str] | None = None) -> int:
                 provider_name=provider_name,
                 model=config.tts_model,
                 concurrency=config.tts_concurrency,
+                intro_enabled=bool(intro_text and intro_text.strip()),
+                intro_text=intro_text,
             )
         )
     except ProviderHTTPError as exc:
@@ -667,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"meter={norm.meter} syllables={norm.syllable_counts}")
     print(f"speech_text={norm.speech_text}")
     print(f"takes={takes} cost_usd={manifest['cost_usd']:.6f}")
+    print(f"state={manifest['state']}")
     print(f"job_dir={job_dir}")
     return 0
 

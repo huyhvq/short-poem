@@ -23,6 +23,7 @@ dc pipeline.preview poem.txt                     # xem trước 0đ, không gọ
 dc pipeline.render poem.txt --takes 3 --fake     # thử luồng, không tốn tiền
 dc pipeline.audition --out audition              # audition giọng vi-VN
 dc pipeline.render poem.txt --takes 3 --voice <voice_id>   # render thật
+dc pipeline.render poem.txt --takes 3 --voice <voice_id> --intro-text "Dẫn thơ đã sửa."
 dc pipeline.intro suggest poem.txt --title "..." --author "..." --fake
 dc pipeline.intro render jobs/job-<id> --text "..." --fake
 dc pipeline.intro retry jobs/job-<id> --fake
@@ -51,11 +52,12 @@ In **Văn bản gốc**, **Văn bản đọc**, **Pause plan**, **Thể thơ**, 
 
 ```sh
 dc pipeline.intro suggest poem.txt --title "Truyện Kiều" --author "Nguyễn Du"   # chỉ text provider
+dc pipeline.render poem.txt --takes 3 --intro-file intro.txt                   # render kèm Dẫn thơ
 dc pipeline.intro render jobs/job-<id> --text-file intro.txt                   # đúng text đã sửa
 dc pipeline.intro retry jobs/job-<id>                                          # retry, không render lại Take
 ```
 
-`pipeline.intro suggest` chỉ gọi **Provider** text (`gemini-3.5-flash-lite`), trả draft ≤35 từ / 1–3 câu và không gọi TTS. `render`/`retry` đọc **Dẫn thơ** đã sửa trong manifest (hoặc `--text`/`--text-file`), dùng đúng **Giọng** và **Style** của **Bài thơ**. Hàm ghép **Dẫn thơ → 0,9 giây im lặng → Bài thơ** (`join_intro_and_poem`) là seam cho Mix/Final ở ticket 07.
+`pipeline.intro suggest` chỉ gọi **Provider** text (`gemini-3.5-flash-lite`), trả draft ≤35 từ / 1–3 câu và không gọi TTS; draft không đạt ràng buộc bị từ chối nhưng cost lời gọi vẫn được báo. `--intro-text`/`--intro-file` bật **Dẫn thơ** ngay từ lần render đầu; `pipeline.intro render`/`retry` đọc **Dẫn thơ** đã sửa trong manifest (hoặc `--text`/`--text-file`), dùng đúng **Giọng** và **Style** của **Bài thơ**. Hàm ghép **Dẫn thơ → 0,9 giây im lặng → Bài thơ** (`join_intro_and_poem`) là seam cho Mix/Final ở ticket 07.
 
 **Dẫn thơ** lỗi → **Job** `failed` nhưng các **Take** vẫn được giữ; `pipeline.intro retry` render lại **Dẫn thơ** mà không gọi lại TTS cho **Take**. Tắt **Dẫn thơ** thì không có lời gọi text/TTS intro và **Job** không có điều kiện fail intro. Cost gợi ý ghi vào `cost.text`, cost TTS intro vào `cost.tts`, mọi **Attempt** vào `cost_log.jsonl`.
 
