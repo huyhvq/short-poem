@@ -12,6 +12,7 @@ import {
   extractApiError,
   formatPauseKind,
   formatUsd,
+  isTerminalJobEvent,
   progressFromJob,
 } from "../pipeline/api/static/core.js";
 
@@ -218,4 +219,35 @@ test("extractApiError and formatting helpers handle object detail and sub-cent U
   assert.equal(formatPauseKind("ngat"), "Ngắt");
   assert.equal(formatPauseKind("nghi_dong"), "Nghỉ dòng");
   assert.equal(formatPauseKind("nghi_kho"), "Nghỉ khổ");
+});
+
+test("isTerminalJobEvent ignores intermediate running job events", () => {
+  assert.equal(
+    isTerminalJobEvent({ stage: "intro", status: "done", done: 1, total: 1 }),
+    false,
+  );
+  assert.equal(
+    isTerminalJobEvent({ stage: "job", status: "running", done: 0, total: 1 }),
+    false,
+  );
+  assert.equal(
+    isTerminalJobEvent({ stage: "job", status: "running", done: 1, total: 1 }),
+    false,
+  );
+  assert.equal(
+    isTerminalJobEvent({ stage: "job", status: "done", done: 0, total: 1 }),
+    false,
+  );
+  assert.equal(
+    isTerminalJobEvent({ stage: "job", status: "done", done: 1, total: 1 }),
+    true,
+  );
+  assert.equal(
+    isTerminalJobEvent({ stage: "job", status: "partial", done: 1, total: 1 }),
+    true,
+  );
+  assert.equal(
+    isTerminalJobEvent({ stage: "job", status: "failed", done: 1, total: 1 }),
+    true,
+  );
 });

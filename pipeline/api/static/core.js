@@ -126,6 +126,16 @@ function computeProgressPercent(stages, state) {
   return Math.round((completed / units) * 100);
 }
 
+export function isTerminalJobEvent(event) {
+  if (!event || event.stage !== "job") return false;
+  const terminal =
+    event.status === "done" ||
+    event.status === "partial" ||
+    event.status === "failed";
+  if (!terminal) return false;
+  return event.done === undefined ? true : Number(event.done) >= 1;
+}
+
 export function applySseEvent(progress, event) {
   if (!event || typeof event !== "object") return progress;
   const nextStages = { ...progress.stages };

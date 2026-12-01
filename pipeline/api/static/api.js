@@ -1,4 +1,4 @@
-import { extractApiError } from "./core.js";
+import { extractApiError, isTerminalJobEvent } from "./core.js";
 
 export class ApiError extends Error {
   constructor(status, message, job = null) {
@@ -126,7 +126,7 @@ export function subscribeJobEvents(jobId, { onEvent, onDone, onError } = {}) {
       return;
     }
     if (onEvent) onEvent(data);
-    if (data.stage === "job") {
+    if (isTerminalJobEvent(data)) {
       close();
       if (onDone) onDone(data);
     }

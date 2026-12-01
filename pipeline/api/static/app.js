@@ -35,6 +35,7 @@ const state = {
   progress: createInitialProgress(3, true, null),
   busy: false,
   unsubscribeSse: null,
+  pollTimer: null,
   takesModule: null,
   recentModule: null,
 };
@@ -645,6 +646,27 @@ function stopSse() {
     state.unsubscribeSse();
     state.unsubscribeSse = null;
   }
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+async function syncAfterStreamEnd(jobId) {
+  try {
+    const job = await getJob(jobId);
+    if (state.activeJobId !== jobId) return;
+    setActiveJob(job);
+    if (!job.worker_finished) {
+      state.pollTimer = setTimeout(() => syncAfterStreamEnd(jobId), 800);
+      return;
+    }
+    setBusy(false);
+    await refreshRecentJobs();
+  } catch (err) {
+    showFormError(err.message);
+    setBusy(false);
+  }
 }
 
 function attachSse(jobId) {
@@ -656,26 +678,11 @@ function attachSse(jobId) {
     },
     async onDone() {
       state.unsubscribeSse = null;
-      try {
-        const job = await getJob(jobId);
-        setActiveJob(job);
-      } catch (err) {
-        showFormError(err.message);
-      } finally {
-        setBusy(false);
-        await refreshRecentJobs();
-      }
+      await syncAfterStreamEnd(jobId);
     },
     async onError() {
       state.unsubscribeSse = null;
-      try {
-        const job = await getJob(jobId);
-        setActiveJob(job);
-      } catch {
-        // giữ nguyên thông tin hiện có
-      } finally {
-        setBusy(false);
-      }
+      await syncAfterStreamEnd(jobId);
     },
   });
 }

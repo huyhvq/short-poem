@@ -47,15 +47,22 @@ def _stage_event(manifest: dict, name: str) -> dict:
 def _job_event(manifest: dict) -> dict:
     errors = manifest.get("errors") or []
     last_error = errors[-1].get("message") if errors else None
+    finished = bool(manifest.get("worker_finished"))
+    raw_state = manifest.get("state")
+    status = (
+        raw_state
+        if finished
+        else ("queued" if raw_state == "queued" else "running")
+    )
     return {
         "stage": "job",
-        "status": manifest.get("state"),
-        "done": 1,
+        "status": status,
+        "done": 1 if finished else 0,
         "total": 1,
         "msg": "",
         "cost_usd": _cost_usd(manifest),
         "error": last_error,
-        "state": manifest.get("state"),
+        "state": status,
         "job_id": manifest.get("job_id"),
     }
 

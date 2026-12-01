@@ -142,6 +142,13 @@ def test_sse_events_until_job_done(tmp_path):
         assert final["status"] in ("done", "partial", "failed")
         assert final["job_id"] == job_id
 
+        intermediate_job_events = [
+            event for event in events[:-1] if event["stage"] == "job"
+        ]
+        for event in intermediate_job_events:
+            assert event["done"] == 0
+            assert event["status"] in ("queued", "running")
+
 
 @requires_ffmpeg
 def test_intro_success_includes_intro_in_final(tmp_path):
