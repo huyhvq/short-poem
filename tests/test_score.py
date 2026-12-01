@@ -398,3 +398,40 @@ def test_click_limit_read_from_preset(tmp_path):
 
     assert "click đầu" in low.notes
     assert "click đầu" not in high.notes
+
+
+def test_new_threshold_keys_read_from_preset():
+    thresholds = load_thresholds()
+    plan = [PauseEvent("nghi_dong", i, 6, 0.35) for i in range(4)]
+    silences = [{"start": float(i), "end": float(i) + 0.3, "duration": 0.3} for i in range(3)]
+    assert pause_structure(plan, silences, gate_ratio=0.75)["gate_ok"] is True
+    assert pause_structure(plan, silences, gate_ratio=0.80)["gate_ok"] is False
+
+    # Override clean.lufs_out_of_range_score and pitch.std_penalty_max
+    pcm = _pcm(_tone(freq=180.0, seconds=0.6))
+    ctx = _ctx(boundaries=0, syllables=[2])
+    t_custom = load_thresholds()
+    t_custom["clean"]["lufs_out_of_range_score"] = 0.2
+    s_custom = score_take(
+        take_index=0,
+        audio=_audio(pcm),
+        transcript=TranscriptResult(text=ctx.speech_text),
+        context=ctx,
+        voice_entry=VOICE,
+        thresholds=t_custom,
+        lufs=-30.0,
+    )
+    t_default = load_thresholds()
+    t_default["clean"]["lufs_out_of_range_score"] = 0.8
+    s_default = score_take(
+        take_index=0,
+        audio=_audio(pcm),
+        transcript=TranscriptResult(text=ctx.speech_text),
+        context=ctx,
+        voice_entry=VOICE,
+        thresholds=t_default,
+        lufs=-30.0,
+    )
+    assert s_custom.breakdown["clean"] < s_default.breakdown["clean"]
+    assert thresholds["pause"]["gate_ratio"] == pytest.approx(0.8)
+

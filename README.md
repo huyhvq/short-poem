@@ -2,7 +2,7 @@
 
 Biến một bài thơ ngắn tiếng Việt (4–8 **Dòng**) thành audio đọc chậm, trầm, có **Dẫn thơ**, nhiều **Take**, chấm điểm và mix nhạc nền.
 
-> Trạng thái: **M1/M2 done + Mix/Final + API** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick đã chạy thật; preview 0đ, **Dẫn thơ** (gợi ý/render/retry), **Preset mix** + **Final** WAV/MP3 và console API (`pipeline.api`) đã có. UI còn lại trong `.scratch/short-poem/issues/`.
+> Trạng thái: **M1–M5 hoàn thiện (Pipeline + Mix/Final + Console API & UI + Calibration)** — pipeline normalize → TTS Gemini direct → Take → ASR/Score → Auto-pick → Mix/Final WAV/MP3 đã chạy thật; Console UI 3 cột tại `http://127.0.0.1:8000` (`pipeline.api`) và **Calibration M5** (`docs/calibration.md`) đã xong. Còn lại mở rộng sau Phase 1 (video M6) trong `docs/spec.md`.
 
 ## Chạy bằng Docker
 
@@ -29,6 +29,8 @@ dc pipeline.intro render jobs/job-<id> --text "..." --fake
 dc pipeline.intro retry jobs/job-<id> --fake
 dc pipeline.mix jobs/job-<id> --preset san_khau
 dc pipeline.mix jobs/job-<id> --preset san_khau_kho
+dc pipeline.calibrate --fake --takes 1              # thử calibration không gọi mạng
+dc pipeline.calibrate --takes 1                     # calibration thật 3 fixture
 dc pipeline.api                                  # console API, 127.0.0.1:8000
 ```
 
@@ -101,6 +103,16 @@ Ghi `scores.json` và cập nhật `manifest.json` qua Job store: `takes[].trans
 
 Pause repair chèn silence vào đúng boundary khi gate <80% (Ngắt ≥0,15s; Nghỉ dòng/khổ ≥0,22s), cập nhật lại WAV + word timestamps rồi mới chấm Hard-fail. Khi mọi Take Hard-fail, Auto-pick chọn Take điểm cao nhất làm `best_effort` kèm lý do; Take `Unscored` không tham gia chọn nhưng vẫn nằm trong manifest. Fixture calibration: `fixtures/luc_bat.txt`, `fixtures/that_ngon.txt`, `fixtures/tu_do.txt`.
 
+### Calibration M5 (3 fixture + chốt ngưỡng)
+
+```sh
+dc pipeline.calibrate --fake --takes 1                              # chạy thử với fake + PCM tổng hợp (0đ)
+dc pipeline.calibrate --takes 1 --out jobs/calibration             # render + ASR + score thật trên 3 fixture
+dc pipeline.calibrate --rescore jobs/calibration/cal-* --evidence  # chấm lại từ cache ASR + bằng chứng take lỗi (0đ)
+```
+
+`presets/score.yaml` là nguồn duy nhất cho toàn bộ ngưỡng/trọng số/hệ số phạt của Score (không còn hardcode trong `pipeline/score.py`), đã hiệu chuẩn trên dữ liệu thật của `gemini-3.8-flash-lite-tts` + `gemini-3.5-transcribe` (`tempo: 0.62–0.95` s/tiếng, `f0_std_limit_hz: 70.0`, `lufs_min: -23.5`, `tail_dbfs: -80.0`, giữ chặt `hard_fail.cer: 0.08` và `pause.*`). Chi tiết số đo và bằng chứng take sạch vs nuốt chữ / quá nhanh / thiếu pause xem `docs/calibration.md`.
+
 ### Danh sách render gần đây
 
 ```sh
@@ -111,12 +123,14 @@ dc pipeline.recent --json          # cho script/API
 
 Đọc `jobs/*/manifest.json`, sắp xếp theo `created_at` mới nhất. Manifest cũ/thiếu field được chuẩn hoá an toàn; manifest hỏng hiện một dòng `invalid` kèm lỗi rõ.
 
-### API local (render + SSE + điều khiển)
+### API & Console UI local (3 cột + SSE + điều khiển)
 
 ```sh
-dc pipeline.api                 # uvicorn 127.0.0.1:8000, không auth
+dc pipeline.api                 # uvicorn 127.0.0.1:8000, mở trình duyệt tại http://127.0.0.1:8000
 dc pipeline.api --port 9000
 ```
+
+Mở `http://127.0.0.1:8000` (không cần build step, vanilla HTML/CSS/ES modules): cột trái nhập **Bài thơ** + **Dẫn thơ** + preview 0đ; cột giữa theo dõi SSE + grid **Take** (waveform Web Audio + canvas, breakdown **Score**, **Auto-pick** / override, remix **Preset mix** 0đ TTS, render thêm **Take**); cột phải nghe/tải **Final** WAV/MP3, xem cost, log lỗi và mở lại **Job** từ "Render gần đây".
 
 Render và theo dõi tiến trình:
 
@@ -174,6 +188,7 @@ python -m pipeline.api
 ## Tài liệu
 
 - `docs/spec.md` — spec hiện hành (source of truth)
+- `docs/calibration.md` — báo cáo calibration M5 trên 3 fixture thật + chốt `presets/score.yaml`
 - `.scratch/short-poem/issues/` — ticket triển khai M2–M5 (blocked-by + acceptance criteria)
 - `docs/adr/` — quyết định kiến trúc (0001–0010)
 - `GLOSSARY.md` — từ vựng domain

@@ -1,4 +1,4 @@
-# Thresholds/weights cho Score (spec §Score). M5 hiệu chuẩn lại bằng 3 fixture.
+# Thresholds/weights cho Score (spec §Score). Đã hiệu chuẩn M5 trên 3 fixture + Gemini TTS/ASR.
 weights:
   cer: 0.40
   pauses: 0.15
@@ -8,31 +8,45 @@ weights:
   integrity: 0.10
 
 tempo:
-  min_s_per_syllable: 0.38
-  max_s_per_syllable: 0.52
+  min_s_per_syllable: 0.62
+  max_s_per_syllable: 0.95
 
 pitch:
-  f0_std_limit_hz: 45.0
+  f0_std_limit_hz: 70.0
+  fallback_score: 0.5
+  std_penalty_max: 0.5
+  default_f0_band: [0.0, 10000.0]
 
 pause:
   min_pause_s: 0.22
   ngat_min_pause_s: 0.15
   missing_hard_fail: 2
+  gate_ratio: 0.8
+  word_align_min_tolerance: 2
+  word_align_relative_tolerance: 0.15
 
 hard_fail:
   cer: 0.08
   clip_ratio: 0.005
 
 clean:
-  lufs_min: -20.0
+  lufs_min: -23.5
   lufs_max: -14.0
   peak_max_dbfs: -1.0
   noise_floor_dbfs: -50.0
+  noise_frame_ms: 20.0
+  peak_scale_db: 10.0
+  noise_scale_db: 20.0
+  lufs_out_of_range_score: 0.5
+  fallback_score: 0.5
 
 integrity:
   tail_ms: 120
-  tail_dbfs: -35.0
+  tail_dbfs: -80.0
   click_limit: 0.5
+  head_ms: 10.0
+  head_click_score: 0.5
+  empty_score: 0.5
 
 silence:
   threshold_db: -40.0

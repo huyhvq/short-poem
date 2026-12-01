@@ -22,8 +22,6 @@ from .types import AudioResult, PauseEvent, TakeScore, TranscriptResult
 TAG_RE = re.compile(r"<[^>]+>")
 PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
 PAUSE_KINDS = ("ngat", "nghi_dong", "nghi_kho")
-WORD_ALIGN_MIN_TOLERANCE = 2
-WORD_ALIGN_RELATIVE_TOLERANCE = 0.15
 
 DEFAULT_SCORE_PATH = Path(__file__).resolve().parent.parent / "presets" / "score.yaml"
 
@@ -43,6 +41,14 @@ def load_thresholds(path: Path | str | None = None) -> dict:
     import yaml
 
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+
+
+def _section_with_defaults(thresholds: dict, section: str) -> dict:
+    sec = dict(thresholds.get(section) or {})
+    defaults = load_thresholds().get(section) or {}
+    for key, value in defaults.items():
+        sec.setdefault(key, value)
+    return sec
 
 
 # ---------------------------------------------------------------- CER
@@ -113,7 +119,9 @@ def clip_ratio(pcm: bytes) -> float:
     return float(np.count_nonzero(np.abs(raw) >= 32767) / raw.size)
 
 
-def noise_floor_dbfs(pcm: bytes, sample_rate: int, *, frame_ms: float = 20.0) -> float | None:
+def noise_floor_dbfs(pcm: bytes, sample_rate: int, *, frame_ms: float | None = None) -> float | None:
+    if frame_ms is None:
+        frame_ms = float(load_thresholds()["clean"]["noise_frame_ms"])
     samples = _samples(pcm)
     frame = max(int(sample_rate * frame_ms / 1000.0), 1)
     if samples.size < frame:
@@ -129,10 +137,18 @@ def detect_silences(
     pcm: bytes,
     sample_rate: int,
     *,
-    threshold_db: float = -40.0,
-    min_silence_s: float = 0.22,
-    frame_ms: float = 10.0,
+    threshold_db: float | None = None,
+    min_silence_s: float | None = None,
+    frame_ms: float | None = None,
 ) -> list[dict]:
+    if threshold_db is None or frame_ms is None or min_silence_s is None:
+        preset = load_thresholds()
+        if threshold_db is None:
+            threshold_db = float(preset["silence"]["threshold_db"])
+        if frame_ms is None:
+            frame_ms = float(preset["silence"]["frame_ms"])
+        if min_silence_s is None:
+            min_silence_s = float(preset["pause"]["min_pause_s"])
     samples = _samples(pcm)
     frame = max(int(sample_rate * frame_ms / 1000.0), 1)
     silences: list[dict] = []
@@ -157,13 +173,25 @@ def detect_silences(
     return silences
 
 
-def _words_align(words: list[dict], syllable_counts: list[int]) -> bool:
+def _words_align(
+    words: list[dict],
+    syllable_counts: list[int],
+    *,
+    min_tolerance: int | None = None,
+    relative_tolerance: float | None = None,
+) -> bool:
     total_syllables = sum(syllable_counts)
     if not words or not total_syllables:
         return False
+    if min_tolerance is None or relative_tolerance is None:
+        pause_cfg = load_thresholds()["pause"]
+        if min_tolerance is None:
+            min_tolerance = int(pause_cfg["word_align_min_tolerance"])
+        if relative_tolerance is None:
+            relative_tolerance = float(pause_cfg["word_align_relative_tolerance"])
     tolerance = max(
-        WORD_ALIGN_MIN_TOLERANCE,
-        int(WORD_ALIGN_RELATIVE_TOLERANCE * total_syllables),
+        min_tolerance,
+        int(relative_tolerance * total_syllables),
     )
     return abs(len(words) - total_syllables) <= tolerance
 
@@ -232,7 +260,7 @@ def _positional_pause_match(
             min_pause_s=min_pause_s,
             ngat_min_pause_s=ngat_min_pause_s,
         )
-        if gap >= required
+        if gap >= required - 1e-9
     )
 
 
@@ -240,11 +268,33 @@ def pause_structure(
     plan: list[PauseEvent],
     silences: list[dict],
     *,
-    min_pause_s: float = 0.22,
-    ngat_min_pause_s: float = 0.15,
+    min_pause_s: float | None = None,
+    ngat_min_pause_s: float | None = None,
+    gate_ratio: float | None = None,
+    word_align_min_tolerance: int | None = None,
+    word_align_relative_tolerance: float | None = None,
     words: list[dict] | None = None,
     syllable_counts: list[int] | None = None,
 ) -> dict:
+    if (
+        min_pause_s is None
+        or ngat_min_pause_s is None
+        or gate_ratio is None
+        or word_align_min_tolerance is None
+        or word_align_relative_tolerance is None
+    ):
+        pause_cfg = load_thresholds()["pause"]
+        if min_pause_s is None:
+            min_pause_s = float(pause_cfg["min_pause_s"])
+        if ngat_min_pause_s is None:
+            ngat_min_pause_s = float(pause_cfg["ngat_min_pause_s"])
+        if gate_ratio is None:
+            gate_ratio = float(pause_cfg["gate_ratio"])
+        if word_align_min_tolerance is None:
+            word_align_min_tolerance = int(pause_cfg["word_align_min_tolerance"])
+        if word_align_relative_tolerance is None:
+            word_align_relative_tolerance = float(pause_cfg["word_align_relative_tolerance"])
+
     boundary = [p for p in plan if p.kind in PAUSE_KINDS]
     expected = len(boundary)
     if expected == 0:
@@ -252,12 +302,17 @@ def pause_structure(
 
     mode = "count"
     # Fallback đếm không map được loại boundary, nên giữ ngưỡng Nghỉ dòng/khổ
-    # (0,22s) để không vô tình chấp nhận pause quá ngắn.
+    # để không vô tình chấp nhận pause quá ngắn.
     actual = min(
         expected,
         len([s for s in silences if s["duration"] >= min_pause_s]),
     )
-    if words and syllable_counts and _words_align(words, syllable_counts):
+    if words and syllable_counts and _words_align(
+        words,
+        syllable_counts,
+        min_tolerance=word_align_min_tolerance,
+        relative_tolerance=word_align_relative_tolerance,
+    ):
         actual = _positional_pause_match(
             _expected_pause_words(boundary, syllable_counts),
             words,
@@ -273,7 +328,7 @@ def pause_structure(
         "actual": actual,
         "missing": missing,
         "ratio": ratio,
-        "gate_ok": ratio >= 0.8,
+        "gate_ok": ratio >= gate_ratio,
         "mode": mode,
     }
 
@@ -318,26 +373,39 @@ def repair_take_pauses(
 ) -> tuple[bytes, list[dict], list[dict]]:
     """Pause repair bằng word timestamps: chèn silence đủ ngưỡng, không gọi lại TTS.
 
-    Chỉ chạy khi pause gate < 80% và word list khớp số Tiếng. Trả PCM mới, log
-    repair và word timestamps đã dịch theo silence để lần chấm lại thấy gap mới.
+    Chỉ chạy khi pause gate < ngưỡng `pause.gate_ratio` và word list khớp số Tiếng. Trả PCM mới,
+    log repair và word timestamps đã dịch theo silence để lần chấm lại thấy gap mới.
     """
-    if not words or not syllable_counts or not _words_align(words, syllable_counts):
+    pause_cfg = _section_with_defaults(thresholds, "pause")
+    silence_cfg = _section_with_defaults(thresholds, "silence")
+    word_align_min = int(pause_cfg["word_align_min_tolerance"])
+    word_align_rel = float(pause_cfg["word_align_relative_tolerance"])
+    if not words or not syllable_counts or not _words_align(
+        words,
+        syllable_counts,
+        min_tolerance=word_align_min,
+        relative_tolerance=word_align_rel,
+    ):
         return pcm, [], words
 
-    min_pause_s = float(thresholds["pause"]["min_pause_s"])
-    ngat_min_pause_s = float(thresholds["pause"]["ngat_min_pause_s"])
+    min_pause_s = float(pause_cfg["min_pause_s"])
+    ngat_min_pause_s = float(pause_cfg["ngat_min_pause_s"])
+    gate_ratio = float(pause_cfg["gate_ratio"])
     silences = detect_silences(
         pcm,
         sample_rate,
-        threshold_db=thresholds["silence"]["threshold_db"],
+        threshold_db=float(silence_cfg["threshold_db"]),
         min_silence_s=ngat_min_pause_s,
-        frame_ms=thresholds["silence"]["frame_ms"],
+        frame_ms=float(silence_cfg["frame_ms"]),
     )
     gate = pause_structure(
         plan,
         silences,
         min_pause_s=min_pause_s,
         ngat_min_pause_s=ngat_min_pause_s,
+        gate_ratio=gate_ratio,
+        word_align_min_tolerance=word_align_min,
+        word_align_relative_tolerance=word_align_rel,
         words=words,
         syllable_counts=syllable_counts,
     )
@@ -439,9 +507,23 @@ def tempo_score(tempo: float, lo: float, hi: float) -> float:
     return max(0.0, 1.0 - (tempo - hi) / hi)
 
 
-def pitch_score(median: float | None, std: float | None, band: tuple[float, float], std_limit: float) -> float:
+def pitch_score(
+    median: float | None,
+    std: float | None,
+    band: tuple[float, float],
+    std_limit: float,
+    *,
+    fallback_score: float | None = None,
+    std_penalty_max: float | None = None,
+) -> float:
+    if fallback_score is None or std_penalty_max is None:
+        pitch_cfg = load_thresholds()["pitch"]
+        if fallback_score is None:
+            fallback_score = float(pitch_cfg["fallback_score"])
+        if std_penalty_max is None:
+            std_penalty_max = float(pitch_cfg["std_penalty_max"])
     if median is None:
-        return 0.5
+        return fallback_score
     lo, hi = band
     if lo <= median <= hi:
         base = 1.0
@@ -450,7 +532,7 @@ def pitch_score(median: float | None, std: float | None, band: tuple[float, floa
     else:
         base = max(0.0, 1.0 - (median - hi) / max(hi, 1e-9))
     if std is not None and std > std_limit:
-        base -= min(0.5, (std - std_limit) / std_limit * 0.5)
+        base -= min(std_penalty_max, (std - std_limit) / std_limit * std_penalty_max)
     return max(0.0, base)
 
 
@@ -463,32 +545,62 @@ def clean_score(
     thresholds: dict,
     clip_limit: float,
 ) -> float:
+    cfg = thresholds
+    if not all(
+        k in cfg
+        for k in ("peak_scale_db", "noise_scale_db", "lufs_out_of_range_score", "fallback_score")
+    ):
+        defaults = load_thresholds()["clean"]
+        cfg = {**defaults, **cfg}
     parts: list[float] = []
     if peak_db is not None:
-        limit = thresholds["peak_max_dbfs"]
-        parts.append(1.0 if peak_db <= limit else max(0.0, 1.0 - (peak_db - limit) / 10.0))
+        limit = float(cfg["peak_max_dbfs"])
+        scale = max(float(cfg["peak_scale_db"]), 1e-9)
+        parts.append(1.0 if peak_db <= limit else max(0.0, 1.0 - (peak_db - limit) / scale))
     parts.append(1.0 if clip <= clip_limit else 0.0)
     if noise_db is not None:
-        limit = thresholds["noise_floor_dbfs"]
-        parts.append(1.0 if noise_db <= limit else max(0.0, 1.0 - (noise_db - limit) / 20.0))
+        limit = float(cfg["noise_floor_dbfs"])
+        scale = max(float(cfg["noise_scale_db"]), 1e-9)
+        parts.append(1.0 if noise_db <= limit else max(0.0, 1.0 - (noise_db - limit) / scale))
     if lufs is not None:
-        lo, hi = thresholds["lufs_min"], thresholds["lufs_max"]
-        parts.append(1.0 if lo <= lufs <= hi else 0.5)
-    return sum(parts) / len(parts) if parts else 0.5
+        lo, hi = float(cfg["lufs_min"]), float(cfg["lufs_max"])
+        parts.append(1.0 if lo <= lufs <= hi else float(cfg["lufs_out_of_range_score"]))
+    return sum(parts) / len(parts) if parts else float(cfg["fallback_score"])
 
 
 def integrity_score(
     pcm: bytes,
     sample_rate: int,
     *,
-    tail_ms: float = 120.0,
-    tail_dbfs: float = -35.0,
-    click_limit: float = 0.5,
+    tail_ms: float | None = None,
+    tail_dbfs: float | None = None,
+    click_limit: float | None = None,
+    head_ms: float | None = None,
+    head_click_score: float | None = None,
+    empty_score: float | None = None,
 ) -> tuple[float, list[str]]:
+    if any(
+        v is None
+        for v in (tail_ms, tail_dbfs, click_limit, head_ms, head_click_score, empty_score)
+    ):
+        cfg = load_thresholds()["integrity"]
+        if tail_ms is None:
+            tail_ms = float(cfg["tail_ms"])
+        if tail_dbfs is None:
+            tail_dbfs = float(cfg["tail_dbfs"])
+        if click_limit is None:
+            click_limit = float(cfg["click_limit"])
+        if head_ms is None:
+            head_ms = float(cfg["head_ms"])
+        if head_click_score is None:
+            head_click_score = float(cfg["head_click_score"])
+        if empty_score is None:
+            empty_score = float(cfg["empty_score"])
+
     notes: list[str] = []
     samples = _samples(pcm)
     if samples.size == 0:
-        return 0.5, notes
+        return empty_score, notes
     parts: list[float] = []
 
     n_tail = max(int(sample_rate * tail_ms / 1000.0), 1)
@@ -500,12 +612,12 @@ def integrity_score(
         parts.append(0.0)
         notes.append(f"đuôi lửng ({tail_db:.1f} dBFS < {tail_dbfs})")
 
-    head = samples[: max(int(sample_rate * 0.01), 2)]
+    head = samples[: max(int(sample_rate * head_ms / 1000.0), 2)]
     click = float(np.max(np.abs(np.diff(head)))) if head.size > 1 else 0.0
     if click < click_limit:
         parts.append(1.0)
     else:
-        parts.append(0.5)
+        parts.append(head_click_score)
         notes.append("click đầu")
 
     return sum(parts) / len(parts), notes
@@ -535,42 +647,63 @@ def score_take(
             unscored=True,
         )
 
-    weights = thresholds["weights"]
+    weights = _section_with_defaults(thresholds, "weights")
+    pause_cfg = _section_with_defaults(thresholds, "pause")
+    silence_cfg = _section_with_defaults(thresholds, "silence")
+    tempo_cfg = _section_with_defaults(thresholds, "tempo")
+    pitch_cfg = _section_with_defaults(thresholds, "pitch")
+    clean_cfg = _section_with_defaults(thresholds, "clean")
+    integrity_cfg = _section_with_defaults(thresholds, "integrity")
+    hard_fail_cfg = _section_with_defaults(thresholds, "hard_fail")
+
     notes: list[str] = []
-    min_pause_s = float(thresholds["pause"]["min_pause_s"])
-    ngat_min_pause_s = float(thresholds["pause"]["ngat_min_pause_s"])
+    min_pause_s = float(pause_cfg["min_pause_s"])
+    ngat_min_pause_s = float(pause_cfg["ngat_min_pause_s"])
+    gate_ratio = float(pause_cfg["gate_ratio"])
+    word_align_min = int(pause_cfg["word_align_min_tolerance"])
+    word_align_rel = float(pause_cfg["word_align_relative_tolerance"])
 
     cer_value = character_error_rate(context.speech_text, transcript.text)
-    cer_component = max(0.0, 1.0 - cer_value / max(thresholds["hard_fail"]["cer"], 1e-9))
+    cer_component = max(0.0, 1.0 - cer_value / max(float(hard_fail_cfg["cer"]), 1e-9))
 
     silences = detect_silences(
         audio.audio,
         audio.sample_rate,
-        threshold_db=thresholds["silence"]["threshold_db"],
+        threshold_db=float(silence_cfg["threshold_db"]),
         min_silence_s=ngat_min_pause_s,
-        frame_ms=thresholds["silence"]["frame_ms"],
+        frame_ms=float(silence_cfg["frame_ms"]),
     )
     pauses = pause_structure(
         context.pause_plan,
         silences,
         min_pause_s=min_pause_s,
         ngat_min_pause_s=ngat_min_pause_s,
+        gate_ratio=gate_ratio,
+        word_align_min_tolerance=word_align_min,
+        word_align_relative_tolerance=word_align_rel,
         words=transcript.words,
         syllable_counts=context.syllable_counts,
     )
 
     syllables = sum(context.syllable_counts)
     tempo_value = tempo_s_per_syllable(audio.duration_s, syllables)
-    tempo_lo = thresholds["tempo"]["min_s_per_syllable"]
-    tempo_hi = thresholds["tempo"]["max_s_per_syllable"]
+    tempo_lo = float(tempo_cfg["min_s_per_syllable"])
+    tempo_hi = float(tempo_cfg["max_s_per_syllable"])
     tempo_component = tempo_score(tempo_value, tempo_lo, tempo_hi)
     if not (tempo_lo <= tempo_value <= tempo_hi):
         notes.append(f"tempo {tempo_value:.2f} s/tiếng ngoài {tempo_lo:g}–{tempo_hi:g}")
 
     f0_median, f0_std = estimate_f0_stats(audio.audio, audio.sample_rate)
-    band = tuple(voice_entry.get("f0_band") or (0.0, 10000.0))
-    std_limit = thresholds["pitch"]["f0_std_limit_hz"]
-    pitch_component = pitch_score(f0_median, f0_std, band, std_limit)
+    band = tuple(voice_entry.get("f0_band") or pitch_cfg["default_f0_band"])
+    std_limit = float(pitch_cfg["f0_std_limit_hz"])
+    pitch_component = pitch_score(
+        f0_median,
+        f0_std,
+        band,
+        std_limit,
+        fallback_score=float(pitch_cfg["fallback_score"]),
+        std_penalty_max=float(pitch_cfg["std_penalty_max"]),
+    )
     if f0_median is None:
         notes.append("không đo được F0")
     elif not (band[0] <= f0_median <= band[1]):
@@ -579,29 +712,38 @@ def score_take(
         notes.append(f"F0 std {f0_std:.0f} Hz > {std_limit:g} (lên bổng)")
 
     peak = peak_dbfs(audio.audio)
-    noise = noise_floor_dbfs(audio.audio, audio.sample_rate)
+    noise = noise_floor_dbfs(
+        audio.audio, audio.sample_rate, frame_ms=float(clean_cfg["noise_frame_ms"])
+    )
     clip = clip_ratio(audio.audio)
     clean_component = clean_score(
         peak_db=peak,
         clip=clip,
         noise_db=noise,
         lufs=lufs,
-        thresholds=thresholds["clean"],
-        clip_limit=thresholds["hard_fail"]["clip_ratio"],
+        thresholds=clean_cfg,
+        clip_limit=float(hard_fail_cfg["clip_ratio"]),
     )
-    if peak is not None and peak > thresholds["clean"]["peak_max_dbfs"]:
-        notes.append(f"peak {peak:.1f} dBFS > {thresholds['clean']['peak_max_dbfs']:g}")
-    if noise is not None and noise > thresholds["clean"]["noise_floor_dbfs"]:
-        notes.append(f"noise floor {noise:.0f} dBFS > {thresholds['clean']['noise_floor_dbfs']:g}")
-    if lufs is not None and not (thresholds["clean"]["lufs_min"] <= lufs <= thresholds["clean"]["lufs_max"]):
-        notes.append(f"LUFS {lufs:.1f} ngoài {thresholds['clean']['lufs_min']:g}…{thresholds['clean']['lufs_max']:g}")
+    if peak is not None and peak > float(clean_cfg["peak_max_dbfs"]):
+        notes.append(f"peak {peak:.1f} dBFS > {float(clean_cfg['peak_max_dbfs']):g}")
+    if noise is not None and noise > float(clean_cfg["noise_floor_dbfs"]):
+        notes.append(f"noise floor {noise:.0f} dBFS > {float(clean_cfg['noise_floor_dbfs']):g}")
+    if lufs is not None and not (
+        float(clean_cfg["lufs_min"]) <= lufs <= float(clean_cfg["lufs_max"])
+    ):
+        notes.append(
+            f"LUFS {lufs:.1f} ngoài {float(clean_cfg['lufs_min']):g}…{float(clean_cfg['lufs_max']):g}"
+        )
 
     integrity_component, integrity_notes = integrity_score(
         audio.audio,
         audio.sample_rate,
-        tail_ms=thresholds["integrity"]["tail_ms"],
-        tail_dbfs=thresholds["integrity"]["tail_dbfs"],
-        click_limit=float(thresholds["integrity"]["click_limit"]),
+        tail_ms=float(integrity_cfg["tail_ms"]),
+        tail_dbfs=float(integrity_cfg["tail_dbfs"]),
+        click_limit=float(integrity_cfg["click_limit"]),
+        head_ms=float(integrity_cfg["head_ms"]),
+        head_click_score=float(integrity_cfg["head_click_score"]),
+        empty_score=float(integrity_cfg["empty_score"]),
     )
     notes.extend(integrity_notes)
 
@@ -613,16 +755,16 @@ def score_take(
         "clean": clean_component,
         "integrity": integrity_component,
     }
-    total = sum(weights[key] * breakdown.get(key, 0.0) for key in weights)
+    total = sum(float(weights[key]) * breakdown.get(key, 0.0) for key in weights)
 
     hard_fail = False
-    if cer_value > thresholds["hard_fail"]["cer"]:
+    if cer_value > float(hard_fail_cfg["cer"]):
         hard_fail = True
-        notes.append(f"CER {cer_value:.3f} > {thresholds['hard_fail']['cer']}")
-    if clip > thresholds["hard_fail"]["clip_ratio"]:
+        notes.append(f"CER {cer_value:.3f} > {hard_fail_cfg['cer']}")
+    if clip > float(hard_fail_cfg["clip_ratio"]):
         hard_fail = True
-        notes.append(f"clip {clip:.3%} > {thresholds['hard_fail']['clip_ratio']:.1%}")
-    if pauses["missing"] >= thresholds["pause"]["missing_hard_fail"]:
+        notes.append(f"clip {clip:.3%} > {float(hard_fail_cfg['clip_ratio']):.1%}")
+    if pauses["missing"] >= int(pause_cfg["missing_hard_fail"]):
         hard_fail = True
         notes.append(f"thiếu {pauses['missing']} pause so với Pause plan")
     elif pauses["missing"] > 0:
@@ -631,11 +773,11 @@ def score_take(
     if not pauses["gate_ok"]:
         if repairs:
             notes.append(
-                f"pause gate {pauses['ratio']:.0%} < 80% — vẫn cần pause repair"
+                f"pause gate {pauses['ratio']:.0%} < {gate_ratio:.0%} — vẫn cần pause repair"
             )
         else:
             notes.append(
-                f"pause gate {pauses['ratio']:.0%} < 80% — không repair được "
+                f"pause gate {pauses['ratio']:.0%} < {gate_ratio:.0%} — không repair được "
                 "(thiếu word timestamps hoặc không khớp số Tiếng)"
             )
     if repairs:

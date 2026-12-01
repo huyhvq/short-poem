@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 
 from ..config import Config
 from ..jobstore import JobStore, ManifestError
@@ -36,6 +37,7 @@ MEDIA_TYPES = {
     ".json": "application/json",
     ".txt": "text/plain",
 }
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def _build_missing_providers(config: Config, tts_provider, asr_provider, text_provider):
@@ -276,6 +278,10 @@ def create_app(
                 "selected": config.voice_id(),
                 "voices": list(config.voices.get("voices") or []),
             },
+            "takes": {
+                "default": config.takes_default,
+                "max": config.takes_max,
+            },
             "capabilities": {
                 "tts": asdict(tts_provider.capabilities),
                 "asr": asdict(asr_provider.capabilities),
@@ -308,4 +314,10 @@ def create_app(
         return FileResponse(target, media_type=media_type)
 
     app.include_router(controls_router)
+
+    @app.get("/", include_in_schema=False)
+    async def get_console_index():
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     return app

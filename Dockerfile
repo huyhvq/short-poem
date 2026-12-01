@@ -20,6 +20,7 @@ RUN pip install -e ".[dev]"
 # COPY tường minh — KHÔNG `COPY . .` để chắc chắn .env/keys không bị bake vào image
 # (wslc build có thể không đọc .dockerignore như Docker).
 COPY presets ./presets
+COPY fixtures ./fixtures
 COPY tests ./tests
 COPY audition.py ./
 

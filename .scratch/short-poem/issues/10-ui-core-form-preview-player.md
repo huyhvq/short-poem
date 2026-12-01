@@ -4,11 +4,15 @@
 
 **Blocked by:** 09 — API preview + điều khiển
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Form đủ poem, title, author, Giọng, Style, Preset nhịp, Preset mix, số Take và Dẫn thơ (checkbox + textarea + nút gợi ý).
-- [ ] Preview hiện Văn bản đọc, Pause plan và cost ước tính trước khi render.
-- [ ] Render không reload; SSE cập nhật stage, done, total, cost.
-- [ ] Player Final và tải WAV/MP3; hiện cost thực tế sau render.
-- [ ] Log lỗi hiện rõ lỗi provider, quota và lý do Score.
-- [ ] Layout 3 cột, chạy localhost, không cần build step.
+- [x] Form đủ poem, title, author, Giọng, Style, Preset nhịp, Preset mix, số Take và Dẫn thơ (checkbox + textarea + nút gợi ý).
+- [x] Preview hiện Văn bản đọc, Pause plan và cost ước tính trước khi render.
+- [x] Render không reload; SSE cập nhật stage, done, total, cost.
+- [x] Player Final và tải WAV/MP3; hiện cost thực tế sau render.
+- [x] Log lỗi hiện rõ lỗi provider, quota và lý do Score.
+- [x] Layout 3 cột, chạy localhost, không cần build step.
+
+## Comments
+
+- 2026-12-01 — Implemented 3-column vanilla HTML/CSS/ES-module Console UI in `pipeline/api/static/{index.html,styles.css,api.js,core.js,app.js}` served from `GET /` and `/static/*` in `pipeline/api/app.py` (with `takes.default`/`takes.max` exposed on `/api/presets`). Enforces ADR-0010 explicit `intro` rule, zero build step, and zero external CDN dependencies.
