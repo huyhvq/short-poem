@@ -538,20 +538,38 @@ code {
 
 .row-2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
+  align-items: stretch;
 }
 
 .row-voice {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 96px;
   gap: 8px;
+  align-items: stretch;
 }
 
 .row-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+
+.row-2 > .field > .field-label,
+.row-voice > .field > .field-label,
+.row-2 > .field > .intro-head,
+.row-voice > .field > .intro-head {
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+.row-2 > .field > select,
+.row-2 > .field > input,
+.row-voice > .field > select,
+.row-voice > .field > input {
+  margin-top: auto;
 }
 
 @media (max-width: 480px) {
@@ -603,6 +621,9 @@ select {
 select {
   appearance: none;
   padding-right: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b919e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 7px center;
@@ -840,7 +861,11 @@ input[type="checkbox"] {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
+}
+
+.intro-head > .field-label {
+  white-space: nowrap;
 }
 
 .checkbox-label {
@@ -1048,6 +1073,10 @@ input[type="checkbox"] {
 .hint-line {
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.hint-line:empty {
+  display: none;
 }
 
 /* Alerts */
