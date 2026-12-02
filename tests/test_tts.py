@@ -149,6 +149,34 @@ async def test_attempts_include_retry_history():
     assert result.attempts[1].cost.usd == pytest.approx(result.cost.usd)
 
 
+async def test_retry_applies_jitter_around_retry_delay():
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return httpx.Response(
+                429, json={"error": {"code": 429}, "details": [{"retryDelay": "2s"}]}
+            )
+        return httpx.Response(
+            200, json={"steps": [{"content": [{"type": "audio", "data": _wav_b64(0.1)}]}]}
+        )
+
+    provider = GeminiTTSProvider(
+        "test-key",
+        pricing=PRICING,
+        transport=httpx.MockTransport(handler),
+        sleep_fn=record_sleep,
+    )
+    await provider.synthesize("x", "Kore")
+    assert len(sleeps) == 2
+    assert all(1.5 <= s <= 2.6 for s in sleeps)
+
+
 async def test_failed_attempts_attached_to_error():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(403, json={"error": {"code": 403}})

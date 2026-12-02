@@ -1,0 +1,3 @@
+# Respell dùng chung (Global) cho Console UI và CLI (ADR-0011).
+# Cặp source -> target; tầng theo Job có thể ghi đè hoặc đặt target = source để tắt riêng.
+entries: {}

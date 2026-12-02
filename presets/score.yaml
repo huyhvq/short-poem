@@ -8,7 +8,7 @@ weights:
   integrity: 0.10
 
 tempo:
-  min_s_per_syllable: 0.62
+  min_s_per_syllable: 0.45
   max_s_per_syllable: 0.95
 
 pitch:

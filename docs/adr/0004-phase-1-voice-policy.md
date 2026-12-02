@@ -1,3 +1,5 @@
+Status: superseded by ADR-0011
+
 # Phase 1 voice policy: one Northern female voice
 
 Phase 1 dùng **một** giọng Bắc Nữ cố định cho cả **Bài thơ** và **Dẫn thơ**. Việc chọn giọng làm một lần qua `audition.py`: lọc `GET /v1beta/voices?language_code=vi-VN` theo `gender=female`, `pitch=low` (verified 2026-11-29: `persona=Narrator` trả 0 vì catalog `vi-VN` dùng persona khác; filter nữ+trầm trả 5 ứng viên). Nếu không có giọng `vi-VN` đạt, cho phép tạo **một** voice `voice_...` cố định qua Voice design; prebuilt chỉ là backup cuối. Giọng lưu `f0_band` để **Score** chấm đúng. Nhiều giọng/nam/Trung/Nam là phase sau.

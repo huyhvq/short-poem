@@ -19,7 +19,7 @@ import asyncio
 import httpx
 
 from .provider import TextProvider, available_text, make_text, register_text
-from .retry import ProviderHTTPError, post_with_retry
+from .retry import ProviderHTTPError, SharedAsyncClientMixin, post_with_retry
 from .types import Cost, TextCapabilities, TextResult
 from .usage import has_usage_tokens, usage_tokens
 
@@ -69,7 +69,7 @@ def _attach_attempt_costs(attempts, pricing: dict) -> None:
             attempt.cost = estimate_text_cost(attempt.usage, pricing)
 
 
-class GeminiTextProvider(TextProvider):
+class GeminiTextProvider(SharedAsyncClientMixin, TextProvider):
     def __init__(
         self,
         api_key: str,
@@ -78,6 +78,7 @@ class GeminiTextProvider(TextProvider):
         base_url: str = "https://generativelanguage.googleapis.com",
         pricing: dict | None = None,
         max_output_tokens: int = 65536,
+        temperature: float | None = None,
         timeout: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -89,6 +90,7 @@ class GeminiTextProvider(TextProvider):
         self.base_url = base_url.rstrip("/")
         self.pricing = pricing or {}
         self.max_output_tokens = max_output_tokens
+        self.temperature = temperature
         self.timeout = timeout
         self.transport = transport
         self.sleep_fn = sleep_fn
@@ -104,22 +106,23 @@ class GeminiTextProvider(TextProvider):
                 options.get("max_output_tokens", self.max_output_tokens)
             )
         }
-        if options.get("temperature") is not None:
-            generation_config["temperature"] = float(options["temperature"])
+        temperature = options.get("temperature", self.temperature)
+        if temperature is not None:
+            generation_config["temperature"] = float(temperature)
         payload = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": generation_config,
         }
         url = f"{self.base_url}/v1beta/models/{self.model}:generateContent"
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-            try:
-                resp, attempts = await post_with_retry(
-                    client, url, payload, headers, sleep_fn=self.sleep_fn
-                )
-            except ProviderHTTPError as exc:
-                _attach_attempt_costs(exc.attempts, self.pricing)
-                raise
+        client = self._get_client(timeout=self.timeout, transport=self.transport)
+        try:
+            resp, attempts = await post_with_retry(
+                client, url, payload, headers, sleep_fn=self.sleep_fn
+            )
+        except ProviderHTTPError as exc:
+            _attach_attempt_costs(exc.attempts, self.pricing)
+            raise
 
         data = resp.json()
         usage = data.get("usageMetadata") or data.get("usage")
@@ -167,6 +170,8 @@ def build_text_provider(config, *, fake: bool = False) -> TextProvider:
             model=model,
             base_url=config.gemini_base_url(),
             pricing=config.text_pricing(),
+            max_output_tokens=int(getattr(config, "text_max_output_tokens", 65536)),
+            temperature=getattr(config, "text_temperature", None),
         )
     except KeyError as exc:  # pragma: no cover - "gemini" luôn được đăng ký khi import
         raise TextConfigError(str(exc)) from None

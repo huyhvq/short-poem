@@ -23,6 +23,11 @@ class RecentJob:
     created_at: str
     job_dir: Path
     error: str = ""
+    author: str = ""
+    voice: str = ""
+    mix_preset: str = ""
+    music: str = ""
+    selected_mode: str = ""
 
     def as_json(self) -> dict:
         data = asdict(self)
@@ -30,7 +35,13 @@ class RecentJob:
         return data
 
 
-def load_recent(jobs_root: Path | str = "jobs", *, limit: int | None = None) -> list[RecentJob]:
+def load_recent(
+    jobs_root: Path | str = "jobs",
+    *,
+    limit: int | None = None,
+    query: str = "",
+    state: str = "",
+) -> list[RecentJob]:
     jobs_root = Path(jobs_root)
     if not jobs_root.exists():
         return []
@@ -60,9 +71,26 @@ def load_recent(jobs_root: Path | str = "jobs", *, limit: int | None = None) -> 
                 cost_usd=float(manifest["cost"]["total"]),
                 created_at=manifest["created_at"],
                 job_dir=job_dir,
+                author=manifest.get("author") or "",
+                voice=manifest.get("voice") or "",
+                mix_preset=manifest.get("mix_preset") or "",
+                music=manifest.get("music") or "",
+                selected_mode=manifest.get("selected_mode") or "",
             )
         )
     entries.sort(key=lambda entry: entry.created_at, reverse=True)
+    state_filter = state.strip().casefold()
+    if state_filter:
+        entries = [entry for entry in entries if entry.state.casefold() == state_filter]
+    query_filter = query.strip().casefold()
+    if query_filter:
+        entries = [
+            entry
+            for entry in entries
+            if query_filter in entry.job_id.casefold()
+            or query_filter in entry.title.casefold()
+            or query_filter in entry.author.casefold()
+        ]
     if limit is not None:
         entries = entries[: max(0, limit)]
     return entries

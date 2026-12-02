@@ -57,7 +57,7 @@ function peakAmplitude(raw) {
 export function drawWaveformCanvas(
   canvas,
   peaks,
-  { color = "#38bdf8", playedColor = "#f59e0b", background = "#0f172a", playedRatio = 0 } = {}
+  { color = "#525866", playedColor = "#f59e0b", background = "#0b0c0e", playedRatio = 0 } = {}
 ) {
   if (!canvas || typeof canvas.getContext !== "function") return;
   const ctx = canvas.getContext("2d");

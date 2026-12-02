@@ -19,7 +19,8 @@ from typing import Any
 
 import yaml
 
-from .normalize import normalize
+from .normalize import apply_speech_text_override, normalize
+from .respell import load_global_respell, merge_respell_maps
 from .rhythm import RhythmPreset, load_rhythm_preset
 from .types import EmphasisSpan
 
@@ -119,6 +120,9 @@ def build_preview(
     author: str = "",
     rhythm: RhythmPreset | dict | str | None = None,
     respell_map: dict[str, str] | None = None,
+    apply_global_respell: bool = True,
+    global_respell_path: Path | str | None = None,
+    speech_text_override: str | None = None,
     emphasis_spans: list[EmphasisSpan] | None = None,
     capabilities: Any | None = None,
     price_info: dict[str, Any] | None = None,
@@ -133,15 +137,26 @@ def build_preview(
         preset = RhythmPreset.from_dict(str(rhythm.get("name") or "custom"), rhythm)
     else:
         preset = load_rhythm_preset()
+    global_respell = load_global_respell(global_respell_path)
+    job_respell = dict(respell_map or {})
+    applied_respell = merge_respell_maps(
+        global_respell, job_respell, apply_global=apply_global_respell
+    )
     result = normalize(
         poem_text,
         title=title,
         author=author,
         capabilities=capabilities,
         rhythm=preset,
-        respell_map=respell_map,
+        respell_map=applied_respell,
         emphasis_spans=emphasis_spans,
     )
+    effective_speech, speech_edited, override_warn = apply_speech_text_override(
+        result, speech_text_override
+    )
+    warnings = list(result.warnings)
+    if override_warn:
+        warnings.append(override_warn)
     cost_usd, cost_basis, pricing_available = estimate_cost(
         result.estimated_duration_s, price_info, takes=takes
     )
@@ -154,7 +169,13 @@ def build_preview(
         "meter_label": METER_LABELS.get(result.meter, result.meter),
         "syllable_counts": list(result.syllable_counts),
         "original_text": result.original_text,
-        "speech_text": result.speech_text,
+        "normalized_speech_text": result.speech_text,
+        "speech_text": effective_speech,
+        "speech_text_edited": speech_edited,
+        "apply_global_respell": bool(apply_global_respell),
+        "respell_global": global_respell if apply_global_respell else {},
+        "respell_job": job_respell,
+        "respell_applied": applied_respell,
         "lines": [
             {
                 "index": i,
@@ -181,7 +202,7 @@ def build_preview(
         "estimated_cost_usd": cost_usd,
         "pricing_available": pricing_available,
         "cost_basis": cost_basis,
-        "warnings": list(result.warnings),
+        "warnings": warnings,
     }
 
 
@@ -241,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--author", default="")
     parser.add_argument("--rhythm-preset", default=None, help="tên Preset nhịp trong presets/rhythm.yaml")
     parser.add_argument("--respell", action="append", default=[], metavar="SOURCE=TARGET")
+    parser.add_argument("--no-global-respell", action="store_true", help="bỏ qua presets/respell.yaml dùng chung")
     parser.add_argument("--emphasis", action="append", default=[], metavar="LINE:SYLLABLE")
     parser.add_argument("--no-angle-tags", action="store_true", help="giả lập provider thiếu angle tags")
     parser.add_argument("--no-caps-emphasis", action="store_true", help="giả lập provider thiếu caps emphasis")
@@ -273,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
             author=args.author,
             rhythm=preset,
             respell_map=respell_map,
+            apply_global_respell=not args.no_global_respell,
             emphasis_spans=emphasis_spans,
             capabilities=capabilities,
             price_info=load_tts_pricing(),

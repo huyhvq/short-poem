@@ -43,9 +43,91 @@ export function getPresets() {
   return requestJson("/api/presets", { method: "GET" });
 }
 
-export function getJobs(limit = 20) {
-  return requestJson(`/api/jobs?limit=${encodeURIComponent(limit)}`, {
+export function getJobs(limitOrOptions = 20) {
+  const opts =
+    typeof limitOrOptions === "number"
+      ? { limit: limitOrOptions }
+      : limitOrOptions || {};
+  const params = new URLSearchParams();
+  params.set("limit", String(opts.limit ?? 20));
+  if (opts.q) params.set("q", String(opts.q));
+  if (opts.state) params.set("state", String(opts.state));
+  return requestJson(`/api/jobs?${params.toString()}`, {
     method: "GET",
+  });
+}
+
+export function deleteJob(jobId) {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getGlobalRespell() {
+  return requestJson("/api/respell", { method: "GET" });
+}
+
+export function saveGlobalRespell(entries) {
+  return requestJson("/api/respell", {
+    method: "PUT",
+    body: JSON.stringify({ entries }),
+  });
+}
+
+export function getMusicTracks() {
+  return requestJson("/api/music", { method: "GET" });
+}
+
+export async function uploadMusicTrack(file) {
+  const form = new FormData();
+  form.append("file", file);
+  const response = await fetch("/api/music", {
+    method: "POST",
+    body: form,
+  });
+  let body = null;
+  const text = await response.text();
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = { detail: text };
+    }
+  }
+  if (!response.ok) {
+    const parsed = extractApiError(response.status, body);
+    throw new ApiError(response.status, parsed.message, parsed.job);
+  }
+  return body;
+}
+
+export function deleteMusicTrack(filename) {
+  return requestJson(`/api/music/${encodeURIComponent(filename)}`, {
+    method: "DELETE",
+  });
+}
+
+export function getVoiceCatalog({ gender = "", pitch = "" } = {}) {
+  const params = new URLSearchParams();
+  if (gender) params.set("gender", gender);
+  if (pitch) params.set("pitch", pitch);
+  const qs = params.toString();
+  return requestJson(`/api/voices/catalog${qs ? `?${qs}` : ""}`, {
+    method: "GET",
+  });
+}
+
+export function auditionVoice(payload) {
+  return requestJson("/api/voices/audition", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveVoice(payload) {
+  return requestJson("/api/voices", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
@@ -78,6 +160,13 @@ export function suggestIntro(payload) {
   });
 }
 
+export function suggestRhythm(payload) {
+  return requestJson("/api/rhythm/suggest", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export function startRender(payload) {
   return requestJson("/api/render", {
     method: "POST",
@@ -87,6 +176,20 @@ export function startRender(payload) {
 
 export function selectTake(jobId, payload) {
   return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/select`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function remixJob(jobId, payload = {}) {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/mix`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function retryScore(jobId, payload = { force_asr: false }) {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/score`, {
     method: "POST",
     body: JSON.stringify(payload),
   });

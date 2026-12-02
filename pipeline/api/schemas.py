@@ -13,6 +13,11 @@ class RenderRequest(BaseModel):
     voice: str | None = None
     style: str | None = None
     rhythm: str | None = None
+    rhythm_config: dict | None = None
+    respell: dict[str, str] | None = None
+    apply_global_respell: bool = True
+    speech_text: str | None = None
+    emphasis: list[dict] | None = None
     mix_preset: str | None = None
     takes: int | None = None
     # Spec §Dẫn thơ: UI mặc định bật checkbox. Ở API, bỏ trống = tắt vì chưa có
@@ -21,3 +26,4 @@ class RenderRequest(BaseModel):
     intro: bool = False
     intro_text: str | None = None
     music: str | None = None
+    bypass_cache: bool = False

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .audio import insert_silences_smooth
 from .f0 import estimate_f0_stats
 from .types import AudioResult, PauseEvent, TakeScore, TranscriptResult
 
@@ -57,13 +58,29 @@ def strip_tags(text: str) -> str:
     return TAG_RE.sub(" ", text)
 
 
-def normalize_for_cer(text: str) -> str:
+def _fold_homophone_token(word: str) -> str:
+    # Q11: chuẩn hoá biến thể chính tả/đồng âm giọng Bắc trong CER (`i/y`, `ch/tr`, `s/x`, `d/gi`).
+    w = word.replace("y", "i")
+    if w.startswith("tr"):
+        w = "ch" + w[2:]
+    elif w.startswith("x"):
+        w = "s" + w[1:]
+    elif w.startswith("gi"):
+        # Trong chính tả tiếng Việt, "gi" đứng trước "e/ê" (giết/giễu/giệu) tương đương "die..."
+        w = ("die" + w[3:]) if (len(w) > 2 and w[2] == "e") else ("d" + w[2:])
+    return w
+
+
+def normalize_for_cer(text: str, *, fold_homophones: bool = False) -> str:
     text = strip_tags(text).lower()
     text = unicodedata.normalize("NFD", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
     text = text.replace("đ", "d")
     text = PUNCT_RE.sub(" ", text)
-    return " ".join(text.split())
+    tokens = text.split()
+    if fold_homophones:
+        tokens = [_fold_homophone_token(w) for w in tokens]
+    return " ".join(tokens)
 
 
 def _edit_distance(a: str, b: str) -> int:
@@ -81,8 +98,8 @@ def _edit_distance(a: str, b: str) -> int:
 
 
 def character_error_rate(reference: str, hypothesis: str) -> float:
-    ref = normalize_for_cer(reference)
-    hyp = normalize_for_cer(hypothesis)
+    ref = normalize_for_cer(reference, fold_homophones=True)
+    hyp = normalize_for_cer(hypothesis, fold_homophones=True)
     if not ref:
         return 0.0 if not hyp else 1.0
     return _edit_distance(ref, hyp) / len(ref)
@@ -335,30 +352,6 @@ def pause_structure(
 
 # ---------------------------------------------------------------- pause repair
 
-def _insert_silences(
-    pcm: bytes,
-    *,
-    channels: int,
-    sampwidth: int,
-    zero_bytes_by_offset: dict[int, int],
-) -> bytes:
-    """Chèn zero-frame tại byte offset, duyệt từ phải sang trái để offset cũ không lệch."""
-    frame_bytes = channels * sampwidth
-    normalized: dict[int, int] = {}
-    for raw_offset, nbytes in zero_bytes_by_offset.items():
-        offset = min(max(raw_offset, 0), len(pcm))
-        offset -= offset % frame_bytes
-        normalized[offset] = max(normalized.get(offset, 0), nbytes)
-    pieces: list[bytes] = []
-    prev = len(pcm)
-    for offset in sorted(normalized, reverse=True):
-        pieces.append(pcm[offset:prev])
-        pieces.append(b"\x00" * normalized[offset])
-        prev = offset
-    pieces.append(pcm[:prev])
-    pieces.reverse()
-    return b"".join(pieces)
-
 
 def repair_take_pauses(
     pcm: bytes,
@@ -373,8 +366,10 @@ def repair_take_pauses(
 ) -> tuple[bytes, list[dict], list[dict]]:
     """Pause repair bằng word timestamps: chèn silence đủ ngưỡng, không gọi lại TTS.
 
-    Chỉ chạy khi pause gate < ngưỡng `pause.gate_ratio` và word list khớp số Tiếng. Trả PCM mới,
-    log repair và word timestamps đã dịch theo silence để lần chấm lại thấy gap mới.
+    Chạy khi pause gate < ngưỡng `pause.gate_ratio` hoặc số pause thiếu đạt
+    `pause.missing_hard_fail` (tránh vùng chết >=80% vẫn bị hard-fail trên bài dài),
+    với điều kiện word list khớp số Tiếng. Trả PCM mới, log repair và word
+    timestamps đã dịch theo silence để lần chấm lại thấy gap mới.
     """
     pause_cfg = _section_with_defaults(thresholds, "pause")
     silence_cfg = _section_with_defaults(thresholds, "silence")
@@ -391,6 +386,7 @@ def repair_take_pauses(
     min_pause_s = float(pause_cfg["min_pause_s"])
     ngat_min_pause_s = float(pause_cfg["ngat_min_pause_s"])
     gate_ratio = float(pause_cfg["gate_ratio"])
+    missing_hard_fail = int(pause_cfg["missing_hard_fail"])
     silences = detect_silences(
         pcm,
         sample_rate,
@@ -409,14 +405,14 @@ def repair_take_pauses(
         words=words,
         syllable_counts=syllable_counts,
     )
-    if gate["gate_ok"]:
+    if gate["gate_ok"] and gate["missing"] < missing_hard_fail:
         return pcm, [], words
 
-    frame_bytes = channels * sampwidth
-    zero_bytes_by_offset: dict[int, int] = {}
+    frames_by_sample: dict[int, int] = {}
     inserted_s_by_time: dict[float, float] = {}
     repairs: list[dict] = []
     expected = _expected_pause_words(plan, syllable_counts)
+    total_samples = len(pcm) // max(1, channels * sampwidth)
     for event, index, end, gap, required in _expected_gaps(
         expected,
         words,
@@ -428,12 +424,10 @@ def repair_take_pauses(
         need_s = required - gap
         frames = int(math.ceil(need_s * sample_rate))
         inserted_s = frames / sample_rate
-        offset = int(round(end * sample_rate)) * frame_bytes
-        if offset > len(pcm):
+        sample_idx = int(round(end * sample_rate))
+        if sample_idx > total_samples:
             continue
-        zero_bytes_by_offset[offset] = max(
-            zero_bytes_by_offset.get(offset, 0), frames * frame_bytes
-        )
+        frames_by_sample[sample_idx] = max(frames_by_sample.get(sample_idx, 0), frames)
         inserted_s_by_time[end] = max(
             inserted_s_by_time.get(end, 0.0), inserted_s
         )
@@ -482,11 +476,12 @@ def repair_take_pauses(
             repair["verified"] = False
 
     return (
-        _insert_silences(
+        insert_silences_smooth(
             pcm,
+            sample_rate,
             channels=channels,
             sampwidth=sampwidth,
-            zero_bytes_by_offset=zero_bytes_by_offset,
+            frames_by_offset=frames_by_sample,
         ),
         repairs,
         shifted_words,

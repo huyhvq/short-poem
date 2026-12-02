@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  DEFAULT_STYLE,
   STAGE_META,
   applySseEvent,
   buildRenderPayload,
@@ -10,9 +11,14 @@ import {
   countPoemLines,
   createInitialProgress,
   extractApiError,
+  filterRecentJobs,
   formatPauseKind,
+  formatRespellLines,
   formatUsd,
   isTerminalJobEvent,
+  mergeRespellEntries,
+  needsScoreRetry,
+  parseRespellLines,
   progressFromJob,
 } from "../pipeline/api/static/core.js";
 
@@ -59,6 +65,8 @@ test("buildRenderPayload validates poem, takes, and ADR-0010 intro rule", () => 
     voice: "vi-vn-csagent-2",
     style: "slow, deep",
     rhythm: "chuan",
+    rhythmConfig: { name: "tu_nhien", line_caesura: { 0: [4] } },
+    emphasis: [{ line_index: 0, syllable_positions: [] }],
     mix_preset: "san_khau",
     takes: 3,
     introEnabled: true,
@@ -67,6 +75,13 @@ test("buildRenderPayload validates poem, takes, and ADR-0010 intro rule", () => 
   assert.equal(validWithIntro.ok, true);
   assert.equal(validWithIntro.payload.intro, true);
   assert.equal(validWithIntro.payload.intro_text, "Mời bạn nghe bài Mưa xuân.");
+  assert.deepEqual(validWithIntro.payload.rhythm_config, {
+    name: "tu_nhien",
+    line_caesura: { 0: [4] },
+  });
+  assert.deepEqual(validWithIntro.payload.emphasis, [
+    { line_index: 0, syllable_positions: [] },
+  ]);
 
   // Unchecked intro -> intro: false and intro_text: null even if textarea has draft
   const uncheckedIntro = buildRenderPayload({
@@ -250,4 +265,99 @@ test("isTerminalJobEvent ignores intermediate running job events", () => {
     isTerminalJobEvent({ stage: "job", status: "failed", done: 1, total: 1 }),
     true,
   );
+});
+
+test("parseRespellLines, mergeRespellEntries, and two-tier exception rules work cleanly", () => {
+  const parsed = parseRespellLines("# ghi chú\nNguyễn Du = nguyên du\nKiều = Kiều\n");
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.entries, { "Nguyễn Du": "nguyên du", Kiều: "Kiều" });
+
+  const invalid = parseRespellLines("thiếu dấu bằng");
+  assert.equal(invalid.ok, false);
+
+  const formatted = formatRespellLines({ "Hán-Việt": "hán việt" });
+  assert.equal(formatted, "Hán-Việt = hán việt");
+
+  const merged = mergeRespellEntries(
+    { "Hán-Việt": "hán việt", Kiều: "Kiêu" },
+    { kiều: "kiều", "Chữ Quốc Ngữ": "chữ quốc ngư" },
+    true,
+  );
+  assert.deepEqual(merged.merged, {
+    "Hán-Việt": "hán việt",
+    "Chữ Quốc Ngữ": "chữ quốc ngư",
+  });
+  const disabledItem = merged.items.find((x) => x.source.toLowerCase() === "kiều");
+  assert.equal(disabledItem.origin, "disabled");
+});
+
+test("buildRenderPayload includes respell, edited speech_text, and music when set", () => {
+  const res = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 2,
+    introEnabled: false,
+    introText: "",
+    respell: { Kiều: "Kiêu" },
+    applyGlobalRespell: false,
+    speechTextEdited: true,
+    speechText: "Dòng MỘT <breath> Dòng HAI.",
+    music: "music/rain.mp3",
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.payload.respell, { Kiều: "Kiêu" });
+  assert.equal(res.payload.apply_global_respell, false);
+  assert.equal(res.payload.speech_text, "Dòng MỘT <breath> Dòng HAI.");
+  assert.equal(res.payload.music, "music/rain.mp3");
+});
+
+test("filterRecentJobs and needsScoreRetry match query, state, and unscored takes", () => {
+  const jobs = [
+    { job_id: "job-1", title: "Thu Điếu", author: "Nguyễn Khuyến", state: "done" },
+    { job_id: "job-2", title: "Tràng Giang", author: "Huy Cận", state: "partial" },
+  ];
+  assert.deepEqual(
+    filterRecentJobs(jobs, { query: "khuyến" }).map((j) => j.job_id),
+    ["job-1"],
+  );
+  assert.deepEqual(
+    filterRecentJobs(jobs, { state: "partial" }).map((j) => j.job_id),
+    ["job-2"],
+  );
+  assert.equal(
+    needsScoreRetry({
+      takes: [{ index: 0, asr_status: "unscored" }],
+      stages: { score: { status: "done" } },
+    }),
+    true,
+  );
+  assert.equal(
+    needsScoreRetry({
+      takes: [{ index: 0, asr_status: "ok", score: { total: 0.9 } }],
+      stages: { score: { status: "done" } },
+    }),
+    false,
+  );
+});
+
+test("DEFAULT_STYLE omits long pauses between lines and buildRenderPayload sets bypass_cache", () => {
+  assert.equal(DEFAULT_STYLE.includes("long pauses between lines"), false);
+
+  const resDefault = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 2,
+    introEnabled: false,
+    introText: "",
+  });
+  assert.equal(resDefault.ok, true);
+  assert.equal(resDefault.payload.bypass_cache, false);
+
+  const resBypass = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 2,
+    introEnabled: false,
+    introText: "",
+    bypassCache: true,
+  });
+  assert.equal(resBypass.ok, true);
+  assert.equal(resBypass.payload.bypass_cache, true);
 });

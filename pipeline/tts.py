@@ -24,6 +24,7 @@ from .retry import (  # re-export để `pipeline.tts.ProviderHTTPError` vẫn d
     MAX_RETRY_WAIT,
     TRANSIENT_STATUS,
     ProviderHTTPError,
+    SharedAsyncClientMixin,
     parse_retry_delay,
     post_with_retry,
     quota_message,
@@ -84,7 +85,7 @@ def extract_audio_b64(data: dict) -> str:
     raise ValueError("không tìm thấy audio trong response Gemini")
 
 
-class GeminiTTSProvider(TTSProvider):
+class GeminiTTSProvider(SharedAsyncClientMixin, TTSProvider):
     def __init__(
         self,
         api_key: str,
@@ -140,14 +141,14 @@ class GeminiTTSProvider(TTSProvider):
         }
         url = f"{self.base_url}/v1beta/interactions"
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-            try:
-                resp, attempts = await post_with_retry(
-                    client, url, payload, headers, sleep_fn=self.sleep_fn
-                )
-            except ProviderHTTPError as exc:
-                _attach_attempt_costs(exc.attempts, self.pricing)
-                raise
+        client = self._get_client(timeout=self.timeout, transport=self.transport)
+        try:
+            resp, attempts = await post_with_retry(
+                client, url, payload, headers, sleep_fn=self.sleep_fn
+            )
+        except ProviderHTTPError as exc:
+            _attach_attempt_costs(exc.attempts, self.pricing)
+            raise
 
         data = resp.json()
         wav = base64.b64decode(extract_audio_b64(data))

@@ -19,16 +19,16 @@ LUC_BAT = "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là 
 # ---------------------------------------------------------------- Preset nhịp
 
 
-def test_default_rhythm_preset_preserves_current_behavior():
+def test_default_rhythm_preset_uses_tu_nhien():
     book = load_rhythm_book()
-    assert book.selected == "chuan"
+    assert book.selected == "tu_nhien"
     preset = load_rhythm_preset()
-    assert preset.name == "chuan"
-    assert preset.caesura_positions("luc_bat", 6) == (2, 4)
+    assert preset.name == "tu_nhien"
+    assert preset.caesura_positions("luc_bat", 6) == (2,)
     assert preset.caesura_positions("luc_bat", 8) == (4,)
-    assert preset.caesura_positions("that_ngon", 7) == (2, 4)
+    assert preset.caesura_positions("that_ngon", 7) == (4,)
     assert preset.caesura_positions("tu_do", 5) == ()
-    assert preset.pause_seconds == {"ngat": 0.15, "nghi_dong": 0.35, "nghi_kho": 0.7}
+    assert preset.pause_seconds == {"ngat": 0.15, "nghi_dong": 0.30, "nghi_kho": 0.65}
 
 
 def test_second_preset_changes_caesura_and_pause_durations():
@@ -57,23 +57,23 @@ def test_default_preset_golden_luc_bat():
     assert result.meter == "luc_bat"
     assert result.syllable_counts == [6, 8]
     assert result.speech_text == (
-        "Trăm năm <short pause> trong cõi <short pause> người TA <short pause> "
-        "Chữ tài chữ mệnh <short pause> khéo là ghét NHAU."
+        "Trăm năm <short pause> trong cõi người ta <short pause> "
+        "Chữ tài chữ mệnh <short pause> khéo là ghét nhau."
     )
-    assert [p.kind for p in result.pause_plan] == ["ngat", "ngat", "nghi_dong", "ngat"]
+    assert [p.kind for p in result.pause_plan] == ["ngat", "nghi_dong", "ngat"]
     assert result.pause_plan[0].target_seconds == pytest.approx(0.15)
 
 
 def test_default_preset_golden_that_ngon():
     result = normalize("Trời thu xanh ngắt mấy tầng cao")
     assert result.meter == "that_ngon"
-    assert result.speech_text == "Trời thu <short pause> xanh ngắt <short pause> mấy tầng CAO."
+    assert result.speech_text == "Trời thu xanh ngắt <short pause> mấy tầng cao."
 
 
 def test_default_preset_golden_tu_do_has_no_caesura():
     result = normalize("Gió\nthoảng qua thềm\nrất khẽ")
     assert result.meter == "tu_do"
-    assert result.speech_text == "GIÓ <short pause> thoảng qua THỀM <short pause> rất KHẼ."
+    assert result.speech_text == "Gió <short pause> thoảng qua thềm <short pause> rất khẽ."
 
 
 def test_changing_preset_changes_speech_text_and_pause_plan():
@@ -82,8 +82,8 @@ def test_changing_preset_changes_speech_text_and_pause_plan():
 
     assert alt.speech_text != default.speech_text
     assert alt.speech_text == (
-        "Trăm năm <short pause> trong cõi người TA <short pause> "
-        "Chữ tài <short pause> chữ mệnh <short pause> khéo là ghét NHAU."
+        "Trăm năm <short pause> trong cõi người ta <short pause> "
+        "Chữ tài <short pause> chữ mệnh <short pause> khéo là ghét nhau."
     )
     assert [p.kind for p in alt.pause_plan] == ["ngat", "nghi_dong", "ngat", "ngat"]
     assert alt.pause_plan[0].target_seconds == pytest.approx(0.30)
@@ -97,7 +97,7 @@ def test_rhythm_preset_accepts_dict():
         "pause_seconds": {"ngat": 0.2, "nghi_dong": 0.4, "nghi_kho": 0.8},
     }
     result = normalize(LUC_BAT, rhythm=rhythm)
-    assert result.speech_text.startswith("Trăm năm trong <short pause> cõi người TA")
+    assert result.speech_text.startswith("Trăm năm trong <short pause> cõi người ta")
     assert result.pause_plan[0].target_seconds == pytest.approx(0.2)
 
 
@@ -113,19 +113,19 @@ def test_interval_golden_kho_and_punctuation():
     assert result.syllable_counts == [6, 8, 6]
     assert any(p.kind == "nghi_kho" and p.line_index == 1 for p in result.pause_plan)
     # Dấu câu của người dùng được giữ; không tự thêm dấu giữa Dòng.
-    assert "phố XƯA?" in result.speech_text
+    assert "phố xưa?" in result.speech_text
 
 
 # ---------------------------------------------------------------- Nhấn (emphasis)
 
 
-def test_emphasis_defaults_to_last_syllable_of_each_line():
+def test_emphasis_defaults_to_none_selective_emphasis():
     result = normalize("Trăm năm trong cõi người ta")
-    assert result.emphasis_spans == (EmphasisSpan(0, (6,)),)
-    assert "người TA." in result.speech_text
+    assert result.emphasis_spans == (EmphasisSpan(0, ()),)
+    assert result.speech_text == "Trăm năm trong cõi người ta."
 
 
-def test_emphasis_span_replaces_default_on_that_line():
+def test_emphasis_span_sets_selective_caps_on_that_line():
     result = normalize(
         "Trăm năm trong cõi người ta",
         emphasis_spans=[EmphasisSpan(0, (2,))],
@@ -135,23 +135,22 @@ def test_emphasis_span_replaces_default_on_that_line():
     assert "TA." not in result.speech_text
 
 
-def test_emphasis_span_can_cover_multiple_positions():
+def test_emphasis_span_caps_to_one_syllable_per_line_with_warning():
     result = normalize(
         "Trăm năm trong cõi người ta",
         emphasis_spans=[EmphasisSpan(0, (2, 4))],
     )
-    assert "Trăm NĂM trong CÕI người ta." in result.speech_text
-    assert "TA." not in result.speech_text
+    assert "Trăm NĂM trong cõi người ta." in result.speech_text
+    assert "CÕI" not in result.speech_text
+    assert any("Nhấn" in w for w in result.warnings)
 
 
-def test_emphasis_span_only_overrides_the_named_line():
+def test_emphasis_span_only_affects_the_named_line():
     poem = "Mưa? xuân\nNgắt mấy tầng cao"
-    result = normalize(poem, emphasis_spans=[EmphasisSpan(0, (1,))])
-    # Dòng 0: span thay cho mặc định, xử lý dấu câu dính và dấu tiếng Việt.
-    assert "MƯA? xuân" in result.speech_text
-    assert "XUÂN" not in result.speech_text
-    # Dòng 1: không có span -> mặc định Tiếng cuối.
-    assert "CAO." in result.speech_text
+    result = normalize(poem, emphasis_spans=[EmphasisSpan(0, (2,))])
+    assert "Mưa? XUÂN" in result.speech_text
+    # Dòng 1: không có span -> không tự viết HOA.
+    assert "cao." in result.speech_text
 
 
 def test_emphasis_out_of_range_warns_and_is_ignored():
@@ -181,8 +180,8 @@ def test_respell_changes_speech_text_only():
 
 
 def test_unspellable_number_warning_surfaces_in_result():
-    result = normalize("số 12345")
-    assert any("12345" in w for w in result.warnings)
+    result = normalize("số 1234567890")
+    assert any("1234567890" in w for w in result.warnings)
 
 
 # ---------------------------------------------------------------- Preview CLI
@@ -219,13 +218,13 @@ def test_preview_json_has_all_sections(tmp_path, capsys):
 
     assert data["title"] == "Truyện Kiều"
     assert data["author"] == "Nguyễn Du"
-    assert data["rhythm_preset"] == "chuan"
+    assert data["rhythm_preset"] == "tu_nhien"
     assert data["meter"] == "luc_bat"
     assert data["syllable_counts"] == [6, 8]
     assert data["original_text"] == LUC_BAT
     assert data["speech_text"] == (
-        "Trăm năm <short pause> trong cõi <short pause> người TA <short pause> "
-        "Chữ tài chữ mệnh <short pause> khéo là ghét NHAU."
+        "Trăm năm <short pause> trong cõi người ta <short pause> "
+        "Chữ tài chữ mệnh <short pause> khéo là ghét nhau."
     )
     assert data["pause_plan"][0] == {
         "kind": "ngat",
@@ -233,13 +232,13 @@ def test_preview_json_has_all_sections(tmp_path, capsys):
         "syllable_position": 2,
         "target_seconds": 0.15,
     }
-    assert [p["kind"] for p in data["pause_plan"]] == ["ngat", "ngat", "nghi_dong", "ngat"]
+    assert [p["kind"] for p in data["pause_plan"]] == ["ngat", "nghi_dong", "ngat"]
     assert data["estimated_duration_s"] > 0
     assert data["pricing_available"] is True
     expected = data["estimated_duration_s"] * 25 / 1_000_000 * 9.0
     assert data["estimated_cost_usd"] == pytest.approx(expected, rel=1e-6)
     assert data["warnings"] == []
-    assert data["emphasis"][0] == {"line_index": 0, "syllable_positions": [6]}
+    assert data["emphasis"][0] == {"line_index": 0, "syllable_positions": []}
 
 
 def test_preview_human_output_lists_sections(tmp_path, capsys):
@@ -291,18 +290,18 @@ def test_preview_emphasis_flag_is_one_based(tmp_path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["emphasis"][0] == {"line_index": 0, "syllable_positions": [2]}
     assert "Trăm NĂM" in data["speech_text"]
-    assert "ghét NHAU" in data["speech_text"]  # Dòng 2 vẫn nhấn mặc định
+    assert "ghét nhau." in data["speech_text"]  # Dòng 2 không tự nhấn mặc định (ADR-0012)
 
 
 def test_preview_surfaces_number_warning_in_json_and_human(tmp_path, capsys):
-    path = _poem_file(tmp_path, "số 12345")
+    path = _poem_file(tmp_path, "số 1234567890")
 
     preview.main([path, "--json"])
     data = json.loads(capsys.readouterr().out)
-    assert any("12345" in w for w in data["warnings"])
+    assert any("1234567890" in w for w in data["warnings"])
 
     preview.main([path])
-    assert "12345" in capsys.readouterr().out
+    assert "1234567890" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

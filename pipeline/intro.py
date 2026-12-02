@@ -21,7 +21,9 @@ from pathlib import Path
 
 from . import fakes, text as _text  # noqa: F401  (đăng ký provider "fake", "gemini")
 from .audio import pcm_to_wav_bytes, wav_duration_s
+from .cache import TTSCache, intro_cache_id
 from .config import Config
+from .constants import derive_intro_style, sanitize_style_prompt
 from .jobstore import (
     JobStore,
     cost_breakdown,
@@ -31,15 +33,18 @@ from .jobstore import (
 )
 from .provider import TextProvider, TTSProvider
 from .retry import ProviderHTTPError
+from .spell import clean_text_for_ear, spell_numbers
 from .text import TextConfigError, build_text_provider
 from .types import (
     CostLogEntry,
     TextResult,
     attempt_cost_usd,
     make_attempt_entries,
+    make_cost_log_entry,
 )
 
-MAX_INTRO_WORDS = 35
+# Prompt yêu cầu khoảng 30–50 chữ/tiếng; giữ trần 60 từ để chừa biên nhỏ cho LLM.
+MAX_INTRO_WORDS = 60
 MIN_INTRO_SENTENCES = 1
 MAX_INTRO_SENTENCES = 3
 INTRO_GAP_S = 0.9
@@ -76,16 +81,26 @@ class IntroJobError(RuntimeError):
 
 
 def build_intro_prompt(poem: str, title: str = "", author: str = "") -> str:
-    """Prompt tiếng Việt khoá chặt: ≤35 từ, 1–3 câu, chỉ dùng title/author/Bài thơ."""
+    """Prompt tiếng Việt tạo đoạn Dẫn thơ sâu lắng, khoảng 30–50 chữ/tiếng (1–3 câu)."""
     return "\n".join(
         [
-            "Bạn viết một đoạn Dẫn thơ tiếng Việt để đọc trước Bài thơ.",
-            "Yêu cầu bắt buộc:",
-            "- Tối đa 35 từ, 1–3 câu.",
-            "- Chỉ dùng thông tin từ tiêu đề, tác giả và nội dung Bài thơ bên dưới.",
-            "- Không bịa tiểu sử, năm sinh, giải thưởng hay chi tiết ngoài Bài thơ.",
-            "- Không sáo rỗng, không lời khen chung chung; giọng trang trọng, chậm rãi.",
-            "- Chỉ trả về đoạn Dẫn thơ, không thêm nhãn hay giải thích.",
+            "Bạn là người dẫn chương trình ngâm thơ có chiều sâu văn học. Hãy viết một đoạn Dẫn thơ tiếng Việt thật tự nhiên để đọc lên trước Bài thơ bên dưới.",
+            "",
+            "Bước 1 (Tư duy ngầm, không in ra):",
+            "Nhận diện thể thơ, bối cảnh (cổ điển hay hiện đại), sắc thái cảm xúc và tứ thơ cốt lõi của bài thơ.",
+            "",
+            "Bước 2 (Viết đoạn Dẫn thơ):",
+            "- Độ dài: 1 đến 3 câu ngắn gọn (khoảng 30 – 50 chữ/tiếng), vừa đủ để tạo dư âm trước khi vào thơ.",
+            "- Giọng điệu: Tự sự, tâm tình, chậm rãi; điều chỉnh sắc thái linh hoạt theo tinh thần bài thơ (hoài niệm, lãng mạn, sâu lắng hay hào sảng).",
+            '- Kỹ thuật thoát ý: Không tóm tắt nội dung bài thơ, không khen ngợi sáo rỗng ("bài thơ tuyệt hay", "tác phẩm nổi tiếng"). Hãy mở đầu bằng một chiêm nghiệm đời thường, một lát cắt cảm xúc hoặc cách thi nhân gửi gắm nỗi lòng, sau đó dẫn tự nhiên vào tác phẩm. Tránh lặp lại một khuôn mẫu mở đầu cố định.',
+            "- Xử lý thông tin:",
+            "  + Nếu có Tiêu đề và Tác giả: Lồng ghép khéo léo vào đoạn dẫn.",
+            '  + Nếu Tiêu đề hoặc Tác giả là "(không có)": Bỏ qua phần khuyết một cách tự nhiên, tuyệt đối không nhắc chữ "không có" hay tự bịa thêm.',
+            "- Ràng buộc sự thật: Được phép dùng những chiêm nghiệm nhân sinh phổ quát để thoát ý, nhưng tuyệt đối không bịa đặt tiểu sử, năm sáng tác, hoàn cảnh ra đời hay giải thưởng ngoài dữ liệu cung cấp.",
+            "- Tối ưu cho giọng đọc: Câu văn mượt mà, ngắt nhịp tự nhiên; không dùng dấu ngoặc đơn, gạch đầu dòng hay ký hiệu lạ.",
+            "- Đầu ra: Chỉ trả về duy nhất đoạn Dẫn thơ hoàn chỉnh, không thêm tiêu đề, nhãn hay lời giải thích.",
+            "",
+            "Dữ liệu đầu vào:",
             f"Tiêu đề: {title or '(không có)'}",
             f"Tác giả: {author or '(không có)'}",
             "Bài thơ:",
@@ -113,7 +128,7 @@ def count_sentences(text: str) -> int:
 
 
 def validate_intro(text: str) -> str:
-    """Chuẩn hoá rồi kiểm tra ≤35 từ và 1–3 câu; trả text đã chuẩn hoá."""
+    """Chuẩn hoá rồi kiểm tra trần từ (`MAX_INTRO_WORDS`) và 1–3 câu; trả text đã chuẩn hoá."""
     normalized = normalize_intro_text(text)
     if not normalized:
         raise IntroSuggestionError("Dẫn thơ rỗng.")
@@ -130,6 +145,18 @@ def validate_intro(text: str) -> str:
     return normalized
 
 
+def normalize_intro_for_tts(text: str) -> tuple[str, list[str]]:
+    """Chuẩn hoá Dẫn thơ cho tai nghe (lọc nhãn/tag lỗi, bung số/ngày, giữ dấu kết câu)."""
+    s = normalize_intro_text(text)
+    cleaned, warns = clean_text_for_ear(s)
+    spelled, num_warns = spell_numbers(cleaned)
+    warns.extend(num_warns)
+    out = " ".join(spelled.split())
+    if out and out[-1] not in ".!?…":
+        out += "."
+    return out, warns
+
+
 async def suggest_intro(
     text_provider: TextProvider,
     poem: str,
@@ -140,7 +167,8 @@ async def suggest_intro(
 ) -> TextResult:
     """Gọi duy nhất TextProvider; normalize + validate draft, không render/TTS."""
     prompt = build_intro_prompt(poem, title=title, author=author)
-    result = await text_provider.complete(prompt, **options)
+    call_options = {"max_output_tokens": 4096, **options}
+    result = await text_provider.complete(prompt, **call_options)
     try:
         normalized = validate_intro(result.text)
     except IntroSuggestionError as exc:
@@ -156,8 +184,9 @@ async def render_intro(
     voice: str,
     style: str | None,
 ):
-    """Gọi TTS với đúng text đã sửa và cùng Giọng/Style của Bài thơ."""
-    return await tts_provider.synthesize(text, voice, style)
+    """Chuẩn hoá Dẫn thơ cho tai nghe rồi gọi TTS với Giọng/Style tương ứng."""
+    speech, _ = normalize_intro_for_tts(text)
+    return await tts_provider.synthesize(speech, voice, style)
 
 
 def silence_bytes(
@@ -231,12 +260,14 @@ async def retry_intro(
     style: str | None = None,
     provider_name: str | None = None,
     model: str | None = None,
+    cache: TTSCache | None = None,
+    bypass_cache: bool = True,
 ) -> dict:
     """Render lại Dẫn thơ từ `intro.text` đã lưu (hoặc bản sửa), giữ nguyên Takes."""
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
     manifest = store.read()
-    takes, voice, style, inferred_provider = _job_intro_context(
+    takes, voice, poem_style, inferred_provider = _job_intro_context(
         manifest, voice, style
     )
     if not takes:
@@ -252,61 +283,90 @@ async def retry_intro(
 
     provider_name = provider_name or inferred_provider
     model = model or getattr(tts_provider, "model", "") or manifest.get("model") or ""
+    clean_style, _ = sanitize_style_prompt(poem_style)
+    intro_style = derive_intro_style(clean_style)
+    intro_speech, _ = normalize_intro_for_tts(intro_text)
+    cid = intro_cache_id(provider_name, model, voice, intro_style, intro_speech)
+
+    cached_hit = False
     attempt_entries: list[CostLogEntry] = []
-    try:
-        result = await render_intro(
-            tts_provider, intro_text, voice=voice, style=style
-        )
-    except Exception as exc:
-        attempts = list(getattr(exc, "attempts", []) or [])
-        failed_attempt_cost = attempt_cost_usd(attempts, 0.0)
-        attempt_entries = make_attempt_entries(
-            attempts,
-            stage="tts",
-            provider=provider_name,
-            model=model,
-            voice=voice,
-            error=str(exc),
-        )
-        store.append_cost_log(attempt_entries)
+    if cache is not None and not bypass_cache:
+        cached = cache.get(cid)
+        if cached is not None:
+            result = cached
+            cached_hit = True
 
-        def fail_intro(current: dict) -> dict:
-            stage_finished(current, "intro", error=str(exc))
-            record_error(current, "intro", exc)
-            cost = current.get("cost") or {}
-            current["cost"] = cost_breakdown(
-                tts=float(cost.get("tts") or 0.0),
-                asr=float(cost.get("asr") or 0.0),
-                text=float(cost.get("text") or 0.0),
-                attempt_tts=float(cost.get("attempt_tts") or 0.0)
-                + failed_attempt_cost,
-                attempt_asr=float(cost.get("attempt_asr") or 0.0),
-                attempt_text=float(cost.get("attempt_text") or 0.0),
+    if not cached_hit:
+        try:
+            result = await render_intro(
+                tts_provider, intro_text, voice=voice, style=intro_style
             )
-            current["cost_usd"] = current["cost"]["cost_usd"]
-            current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
-            current["state"] = infer_state(current)
-            return current
+        except Exception as exc:
+            attempts = list(getattr(exc, "attempts", []) or [])
+            failed_attempt_cost = attempt_cost_usd(attempts, 0.0)
+            attempt_entries = make_attempt_entries(
+                attempts,
+                stage="tts",
+                provider=provider_name,
+                model=model,
+                voice=voice,
+                error=str(exc),
+            )
+            store.append_cost_log(attempt_entries)
 
-        store.update(fail_intro)
-        raise
+            def fail_intro(current: dict) -> dict:
+                stage_finished(current, "intro", error=str(exc))
+                record_error(current, "intro", exc)
+                cost = current.get("cost") or {}
+                current["cost"] = cost_breakdown(
+                    tts=float(cost.get("tts") or 0.0),
+                    asr=float(cost.get("asr") or 0.0),
+                    text=float(cost.get("text") or 0.0),
+                    attempt_tts=float(cost.get("attempt_tts") or 0.0)
+                    + failed_attempt_cost,
+                    attempt_asr=float(cost.get("attempt_asr") or 0.0),
+                    attempt_text=float(cost.get("attempt_text") or 0.0),
+                )
+                current["cost_usd"] = current["cost"]["cost_usd"]
+                current["attempt_cost_usd"] = current["cost"]["attempt_cost_usd"]
+                current["state"] = infer_state(current)
+                return current
+
+            store.update(fail_intro)
+            raise
+        if cache is not None:
+            cache.put(cid, result)
 
     wav = pcm_to_wav_bytes(
         result.audio, result.sample_rate, result.channels, result.sampwidth
     )
     (job_dir / "intro.wav").write_bytes(wav)
 
-    billed = result.cost.usd
-    attempt_cost = attempt_cost_usd(result.attempts, billed)
-    attempt_entries = make_attempt_entries(
-        result.attempts,
-        stage="tts",
-        provider=provider_name,
-        model=model,
-        voice=voice,
-        fallback_cost=billed,
-        fallback_request_id=result.request_id,
-    )
+    billed = 0.0 if cached_hit else result.cost.usd
+    attempt_cost = 0.0 if cached_hit else attempt_cost_usd(result.attempts, billed)
+    if cached_hit:
+        attempt_entries = [
+            make_cost_log_entry(
+                stage="tts",
+                provider=provider_name,
+                model=model,
+                voice=voice,
+                cached=True,
+                attempt=-1,
+                status=0,
+                request_id=result.request_id,
+            )
+        ]
+    else:
+        attempt_entries = make_attempt_entries(
+            result.attempts,
+            stage="tts",
+            provider=provider_name,
+            model=model,
+            voice=voice,
+            fallback_cost=billed,
+            fallback_request_id=result.request_id,
+        )
 
     def finish_intro(current: dict) -> dict:
         intro = current.setdefault("intro", {})
@@ -315,13 +375,15 @@ async def retry_intro(
                 "enabled": True,
                 "text": intro_text,
                 "audio": "intro.wav",
+                "cached": cached_hit,
                 "cost": billed,
                 "cost_usd": billed,
                 "provider": {
                     "name": provider_name,
                     "model": model,
                     "voice": voice,
-                    "style": style,
+                    "style": intro_style,
+                    "cached": cached_hit,
                     "request_id": result.request_id,
                 },
             }

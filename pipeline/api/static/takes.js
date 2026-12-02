@@ -1,3 +1,4 @@
+import { needsScoreRetry } from "./core.js";
 import { drawWaveformCanvas, loadAndDrawWaveform } from "./waveform.js";
 
 const BREAKDOWN_METRICS = [
@@ -11,6 +12,32 @@ const BREAKDOWN_METRICS = [
 
 const DEFAULT_MAX_TAKES = 5;
 const BUSY_JOB_STATES = new Set(["queued", "running"]);
+
+// Re-rendering the panel must not re-fetch and re-decode every Take WAV.
+const waveformPeakCache = new Map();
+
+function loadCachedWaveform({ audioUrl, canvas, durationHint = 0, binCount = 120, deps = {}, style = {}, loader }) {
+  const key = `${audioUrl}::${Number(durationHint) || 0}::${Number(binCount) || 120}`;
+  let promise = waveformPeakCache.get(key);
+  if (!promise) {
+    const loadFn = typeof loader === "function" ? loader : loadAndDrawWaveform;
+    promise = loadFn({
+      audioUrl,
+      canvas,
+      ...deps,
+      binCount,
+      style,
+    });
+    waveformPeakCache.set(key, promise);
+    promise.catch(() => waveformPeakCache.delete(key));
+  }
+  return promise.then((res) => {
+    if (res && Array.isArray(res.peaks) && canvas) {
+      drawWaveformCanvas(canvas, res.peaks, style);
+    }
+    return res;
+  });
+}
 
 function formatMetricDetail(key, metrics) {
   if (!metrics || typeof metrics !== "object") return "";
@@ -194,16 +221,38 @@ function createEl(doc, tag, attrs = {}, text = "") {
   return el;
 }
 
-function buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes }) {
+function formatMmSs(seconds) {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num < 0) return "00:00";
+  const whole = Math.floor(num);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function resolveMusicSelection(musicTracks, job) {
+  const list = Array.isArray(musicTracks) ? musicTracks : [];
+  const selected = job?.music || list.find((t) => t.is_default)?.path || list[0]?.path || "";
+  const seen = new Set(list.map((t) => t.path));
+  const options = [...list];
+  if (selected && !seen.has(selected)) {
+    const label = String(selected).split("/").pop() || selected;
+    options.push({ path: selected, name: label, is_default: false });
+  }
+  return { selected, options };
+}
+
+function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendTakes, onRetryScore }) {
   const takes = Array.isArray(job?.takes) ? job.takes : [];
   const maxTakes = Number(job?.takes_max ?? presets?.takes?.max ?? DEFAULT_MAX_TAKES);
   const jobBusy = Boolean(busy || (job && BUSY_JOB_STATES.has(job.state)));
   const hasTakes = takes.length > 0;
   const { selected, list } = resolveMixPresets(presets, job);
+  const musicInfo = resolveMusicSelection(musicTracks, job);
 
   const toolbar = createEl(doc, "div", { className: "takes-toolbar", "data-role": "takes-toolbar" });
 
-  // Preset mix + Remix (0đ TTS)
+  // Preset mix + Nhạc nền + Remix (0đ TTS)
   const mixGroup = createEl(doc, "div", { className: "takes-mix-group" });
   const mixLabel = createEl(doc, "label", { className: "takes-label" }, "Preset mix");
   const mixSelect = createEl(doc, "select", {
@@ -224,12 +273,31 @@ function buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes }) {
   }
   mixSelect.value = selected || options[0]?.name || "";
 
+  let musicSelect = null;
+  if (musicInfo.options.length > 0) {
+    musicSelect = createEl(doc, "select", {
+      className: "takes-select",
+      "data-role": "music-select",
+      disabled: jobBusy || !hasTakes,
+    });
+    for (const track of musicInfo.options) {
+      const opt = createEl(
+        doc,
+        "option",
+        { value: track.path, selected: track.path === musicInfo.selected },
+        track.is_default ? `${track.name} (mặc định)` : track.name
+      );
+      musicSelect.appendChild(opt);
+    }
+    musicSelect.value = musicInfo.selected || musicInfo.options[0]?.path || "";
+  }
+
   const remixBtn = createEl(
     doc,
     "button",
     {
       type: "button",
-      className: "btn btn-secondary",
+      className: "btn btn-secondary btn-sm",
       "data-role": "remix-btn",
       disabled: jobBusy || !hasTakes,
     },
@@ -238,14 +306,51 @@ function buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes }) {
   remixBtn.addEventListener("click", () => {
     if (remixBtn.disabled) return;
     if (typeof onRemix === "function") {
-      onRemix(mixSelect.value);
+      onRemix(mixSelect.value, musicSelect ? musicSelect.value : null);
     }
   });
 
   mixGroup.appendChild(mixLabel);
   mixGroup.appendChild(mixSelect);
+  if (musicSelect) {
+    mixGroup.appendChild(musicSelect);
+  }
   mixGroup.appendChild(remixBtn);
   toolbar.appendChild(mixGroup);
+
+  // Chấm lại Score (tái sử dụng transcript sẵn có hoặc ép gọi lại ASR)
+  if (typeof onRetryScore === "function" || needsScoreRetry(job)) {
+    const scoreGroup = createEl(doc, "div", { className: "takes-score-group" });
+    const forceLabel = createEl(doc, "label", { className: "checkbox-label takes-force-asr" });
+    const forceCheckbox = createEl(doc, "input", {
+      type: "checkbox",
+      "data-role": "force-asr-checkbox",
+      disabled: jobBusy || !hasTakes,
+    });
+    forceLabel.appendChild(forceCheckbox);
+    forceLabel.appendChild(createEl(doc, "span", {}, "Ép gọi lại ASR"));
+
+    const scoreBtn = createEl(
+      doc,
+      "button",
+      {
+        type: "button",
+        className: needsScoreRetry(job) ? "btn btn-mono btn-sm" : "btn btn-secondary btn-sm",
+        "data-role": "retry-score-btn",
+        disabled: jobBusy || !hasTakes,
+      },
+      "Chấm lại Score"
+    );
+    scoreBtn.addEventListener("click", () => {
+      if (scoreBtn.disabled) return;
+      if (typeof onRetryScore === "function") {
+        onRetryScore(Boolean(forceCheckbox.checked));
+      }
+    });
+    scoreGroup.appendChild(scoreBtn);
+    scoreGroup.appendChild(forceLabel);
+    toolbar.appendChild(scoreGroup);
+  }
 
   // Append takes
   const appendGroup = createEl(doc, "div", { className: "takes-append-group" });
@@ -257,6 +362,7 @@ function buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes }) {
     value: "1",
     className: "takes-count-input",
     "data-role": "append-count",
+    "aria-label": "Số Take cần render thêm",
     disabled: jobBusy || remaining === 0,
   });
   countInput.value = "1";
@@ -267,7 +373,7 @@ function buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes }) {
     "button",
     {
       type: "button",
-      className: "btn btn-primary",
+      className: "btn btn-mono btn-sm",
       "data-role": "append-takes-btn",
       disabled: !canAddInitial,
     },
@@ -296,7 +402,7 @@ function buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes }) {
   return toolbar;
 }
 
-function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, waveformDeps }) {
+function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, waveformDeps }) {
   const jobBusy = Boolean(busy || (job && BUSY_JOB_STATES.has(job.state)));
   const badge = getTakeStatusBadge(take, job);
   const scoreInfo = formatScoreBreakdown(take);
@@ -336,52 +442,189 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, wavef
   );
   card.appendChild(header);
 
-  // Waveform canvas & Audio player
+  // Waveform canvas & Custom Mini-Transport + hidden native Audio element
+  const transportRow = createEl(doc, "div", { className: "take-transport-row" });
+  const playBtn = createEl(doc, "button", {
+    type: "button",
+    className: "take-play-btn",
+    "data-role": "take-play-btn",
+    "aria-label": `Phát Take ${takeNumber}`,
+    "aria-pressed": "false",
+    disabled: !take.audio_url,
+  });
+  playBtn.appendChild(createEl(doc, "span", { className: "play-glyph", "aria-hidden": "true" }));
+
+  const waveShell = createEl(doc, "div", { className: "waveform-shell" });
   const canvas = createEl(doc, "canvas", {
     className: "take-waveform",
     "data-role": "waveform-canvas",
     width: "280",
-    height: "56",
+    height: "44",
+    tabindex: take.audio_url ? "0" : "-1",
+    role: "slider",
+    "aria-disabled": take.audio_url ? undefined : "true",
+    "aria-label": `Tua Take ${takeNumber}`,
+    "aria-valuemin": "0",
+    "aria-valuemax": "100",
+    "aria-valuenow": "0",
+    "aria-valuetext": "00:00 / 00:00",
   });
   canvas.width = 280;
-  canvas.height = 56;
-  card.appendChild(canvas);
+  canvas.height = 44;
+  waveShell.appendChild(canvas);
 
+  const initialDur = Number.isFinite(Number(take.duration_s)) ? formatMmSs(take.duration_s) : "00:00";
+  const timecodeEl = createEl(
+    doc,
+    "span",
+    { className: "take-timecode mono-num", "data-role": "take-timecode" },
+    `00:00 / ${initialDur}`
+  );
+
+  transportRow.appendChild(playBtn);
+  transportRow.appendChild(waveShell);
+  transportRow.appendChild(timecodeEl);
+  card.appendChild(transportRow);
+
+  // The native element is driven by the custom transport; keep it out of the tab order.
   const audio = createEl(doc, "audio", {
     className: "take-audio",
-    controls: true,
-    preload: "none",
+    preload: "metadata",
+    tabindex: "-1",
+    "aria-hidden": "true",
     src: take.audio_url || "",
   });
 
+  const waveStyle = {
+    background: "#0b0c0e",
+    color: "#525866",
+    playedColor: "#f59e0b",
+    ...(waveformDeps?.style || {}),
+  };
+
+  const takeDuration = () => {
+    if (Number.isFinite(audio.duration) && audio.duration > 0) return audio.duration;
+    const fallback = Number(take.duration_s);
+    return Number.isFinite(fallback) && fallback > 0 ? fallback : 0;
+  };
+
   let cachedPeaks = null;
   if (take.audio_url) {
-    const drawWaveform = waveformDeps?.loadAndDrawWaveform || loadAndDrawWaveform;
-    Promise.resolve(
-      drawWaveform({
-        audioUrl: take.audio_url,
-        canvas,
-        ...(waveformDeps || {}),
-      })
-    )
+    loadCachedWaveform({
+      audioUrl: take.audio_url,
+      canvas,
+      durationHint: take.duration_s,
+      binCount: waveformDeps?.binCount,
+      deps: waveformDeps,
+      style: waveStyle,
+      loader: waveformDeps?.loadAndDrawWaveform,
+    })
       .then((res) => {
         if (res && Array.isArray(res.peaks)) {
           cachedPeaks = res.peaks;
         }
+        if (res && Number.isFinite(res.duration) && res.duration > 0) {
+          timecodeEl.textContent = `${formatMmSs(audio.currentTime || 0)} / ${formatMmSs(res.duration)}`;
+        }
       })
       .catch(() => {
-        drawWaveformCanvas(canvas, []);
+        drawWaveformCanvas(canvas, [], waveStyle);
       });
   } else {
-    drawWaveformCanvas(canvas, []);
+    drawWaveformCanvas(canvas, [], waveStyle);
   }
 
+  const syncTimecode = () => {
+    const dur = takeDuration();
+    const current = Number(audio.currentTime) || 0;
+    timecodeEl.textContent = `${formatMmSs(current)} / ${formatMmSs(dur)}`;
+    const ratio = dur > 0 ? Math.min(1, Math.max(0, current / dur)) : 0;
+    canvas.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    canvas.setAttribute("aria-valuetext", `${formatMmSs(current)} / ${formatMmSs(dur)}`);
+  };
+
+  const seekToRatio = (ratio) => {
+    const dur = takeDuration();
+    if (!dur) return;
+    audio.currentTime = ratio * dur;
+    syncTimecode();
+    if (cachedPeaks) {
+      drawWaveformCanvas(canvas, cachedPeaks, {
+        ...waveStyle,
+        playedRatio: ratio,
+      });
+    }
+  };
+
+  const syncPlayButton = () => {
+    const playing = audio.paused === false;
+    playBtn.classList.toggle("is-playing", playing);
+    playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
+    playBtn.setAttribute("aria-label", `${playing ? "Tạm dừng" : "Phát"} Take ${takeNumber}`);
+  };
+
+  playBtn.addEventListener("click", () => {
+    if (!take.audio_url) return;
+    if (audio.paused !== false) {
+      const res = typeof audio.play === "function" ? audio.play() : null;
+      if (res && typeof res.catch === "function") res.catch(() => {});
+    } else if (typeof audio.pause === "function") {
+      audio.pause();
+    }
+  });
+
+  audio.addEventListener("play", syncPlayButton);
+  audio.addEventListener("pause", syncPlayButton);
+  audio.addEventListener("ended", () => {
+    syncPlayButton();
+    syncTimecode();
+  });
+  audio.addEventListener("loadedmetadata", syncTimecode);
+
   audio.addEventListener("timeupdate", () => {
+    syncTimecode();
     if (!cachedPeaks || !audio.duration) return;
     drawWaveformCanvas(canvas, cachedPeaks, {
-      ...(waveformDeps?.style || {}),
+      ...waveStyle,
       playedRatio: audio.currentTime / audio.duration,
     });
+  });
+
+  canvas.addEventListener("click", (ev) => {
+    const dur = takeDuration();
+    if (!dur || typeof canvas.getBoundingClientRect !== "function") return;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    seekToRatio(Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)));
+  });
+
+  canvas.addEventListener("keydown", (ev) => {
+    if (!take.audio_url) return;
+    const dur = takeDuration();
+    if (!dur) return;
+    const current = Number(audio.currentTime) || 0;
+    let nextRatio = null;
+    if (ev.key === "ArrowLeft") {
+      nextRatio = Math.max(0, current - 5) / dur;
+    } else if (ev.key === "ArrowRight") {
+      nextRatio = Math.min(dur, current + 5) / dur;
+    } else if (ev.key === "Home") {
+      nextRatio = 0;
+    } else if (ev.key === "End") {
+      nextRatio = 1;
+    } else if (ev.key === " " || ev.key === "Enter") {
+      ev.preventDefault();
+      if (audio.paused !== false) {
+        const res = typeof audio.play === "function" ? audio.play() : null;
+        if (res && typeof res.catch === "function") res.catch(() => {});
+      } else if (typeof audio.pause === "function") {
+        audio.pause();
+      }
+      return;
+    }
+    if (nextRatio === null) return;
+    ev.preventDefault();
+    seekToRatio(Math.min(1, Math.max(0, nextRatio)));
   });
 
   card.appendChild(audio);
@@ -393,12 +636,30 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, wavef
   });
   for (const item of scoreInfo.items) {
     const row = createEl(doc, "div", { className: "score-row", "data-metric": item.key });
-    row.appendChild(createEl(doc, "span", { className: "score-label" }, item.label));
+    const rowHead = createEl(doc, "div", { className: "score-row-head" });
+    rowHead.appendChild(createEl(doc, "span", { className: "score-label" }, item.label));
     const valueText =
       item.score !== null
         ? `${item.score.toFixed(2)}${item.detail ? ` (${item.detail})` : ""}`
         : "—";
-    row.appendChild(createEl(doc, "span", { className: "score-value" }, valueText));
+    rowHead.appendChild(createEl(doc, "span", { className: "score-value" }, valueText));
+    row.appendChild(rowHead);
+
+    const meter = createEl(doc, "div", { className: "score-meter" });
+    const pct = item.percent !== null ? item.percent : 0;
+    const tierClass =
+      item.percent === null
+        ? "is-empty"
+        : pct >= 80
+          ? "is-high"
+          : pct >= 55
+            ? "is-mid"
+            : "is-low";
+    const fill = createEl(doc, "div", { className: `score-meter-fill ${tierClass}` });
+    if (fill.style) fill.style.width = `${pct}%`;
+    meter.appendChild(fill);
+    row.appendChild(meter);
+
     breakdownList.appendChild(row);
   }
   card.appendChild(breakdownList);
@@ -419,7 +680,7 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, wavef
     "button",
     {
       type: "button",
-      className: badge.isSelected ? "btn btn-selected" : "btn btn-secondary",
+      className: badge.isSelected ? "btn btn-selected btn-sm" : "btn btn-secondary btn-sm",
       "data-role": "select-take-btn",
       disabled: jobBusy || badge.isOverride,
     },
@@ -429,7 +690,8 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, wavef
     if (selectBtn.disabled) return;
     if (typeof onSelectTake === "function") {
       const mixPreset = typeof getMixPreset === "function" ? getMixPreset() : undefined;
-      onSelectTake(take.index, mixPreset);
+      const musicPath = typeof getMusicPath === "function" ? getMusicPath() : undefined;
+      onSelectTake(take.index, mixPreset, musicPath);
     }
   });
   footer.appendChild(selectBtn);
@@ -453,13 +715,26 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, wavef
  */
 export function renderTakesPanel(
   container,
-  { job, presets = [], busy = false, onSelectTake, onRemix, onAppendTakes, waveformDeps } = {}
+  { job, presets = [], musicTracks = [], busy = false, onSelectTake, onRemix, onAppendTakes, onRetryScore, waveformDeps } = {}
 ) {
   if (!container) return;
   const doc = container.ownerDocument || globalThis.document;
   clearContainer(container);
 
-  const toolbar = buildToolbar(doc, { job, presets, busy, onRemix, onAppendTakes });
+  // Before a Job exists the toolbar is a wall of disabled controls. Show one hint instead.
+  if (!job || !job.job_id) {
+    container.appendChild(
+      createEl(
+        doc,
+        "p",
+        { className: "takes-empty" },
+        "Render hoặc chọn một Job trong “Render gần đây” để so sánh Take."
+      )
+    );
+    return;
+  }
+
+  const toolbar = buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendTakes, onRetryScore });
   container.appendChild(toolbar);
   const getMixPreset = () => {
     const sel =
@@ -467,6 +742,13 @@ export function renderTakesPanel(
         ? toolbar.querySelector('[data-role="mix-preset"]')
         : null;
     return sel ? sel.value : job?.mix_preset || undefined;
+  };
+  const getMusicPath = () => {
+    const sel =
+      typeof toolbar.querySelector === "function"
+        ? toolbar.querySelector('[data-role="music-select"]')
+        : null;
+    return sel ? sel.value : job?.music || undefined;
   };
 
   if (job && job.selected_reason) {
@@ -486,7 +768,7 @@ export function renderTakesPanel(
   } else {
     for (const take of takes) {
       grid.appendChild(
-        buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, waveformDeps })
+        buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, waveformDeps })
       );
     }
   }

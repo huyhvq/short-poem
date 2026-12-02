@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 from collections.abc import Awaitable, Callable
 
@@ -21,6 +22,40 @@ TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 FAIL_FAST_STATUS = {400, 402, 403, 404}
 MAX_RETRIES = 2
 MAX_RETRY_WAIT = 8.0  # giây; dài hơn = quota window, không phải lỗi tức thời
+
+
+def jitter_delay(delay: float, *, low: float = 0.85, high: float = 1.25) -> float:
+    """Thêm jitter ±20% để tránh các luồng song song đập lại 429 cùng thời điểm."""
+    return max(0.5, float(delay) * random.uniform(low, high))
+
+
+class SharedAsyncClientMixin:
+    """Tái sử dụng `httpx.AsyncClient` trên cùng event loop (giữ TLS pool, an toàn qua nhiều `asyncio.run`)."""
+
+    _shared_client: httpx.AsyncClient | None = None
+    _shared_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(
+        self,
+        *,
+        timeout: float,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._shared_client is None
+            or self._shared_client.is_closed
+            or self._shared_loop is not loop
+        ):
+            self._shared_client = httpx.AsyncClient(timeout=timeout, transport=transport)
+            self._shared_loop = loop
+        return self._shared_client
+
+    async def aclose(self) -> None:
+        if self._shared_client is not None and not self._shared_client.is_closed:
+            await self._shared_client.aclose()
+        self._shared_client = None
+        self._shared_loop = None
 
 
 class ProviderHTTPError(RuntimeError):
@@ -115,7 +150,7 @@ async def post_with_retry(
             attempts.append(AttemptRecord(attempt=attempt, status=0, error=error))
             last = ProviderHTTPError(0, error, attempts=attempts)
             if attempt < max_retries:
-                await sleep_fn(1.0 * (2 ** attempt))
+                await sleep_fn(jitter_delay(1.0 * (2 ** attempt)))
                 continue
             raise last
 
@@ -134,7 +169,7 @@ async def post_with_retry(
             record.retry_delay_s = delay
             last = ProviderHTTPError(resp.status_code, resp.text, resp.text, attempts=attempts)
             if attempt < max_retries:
-                await sleep_fn(delay)
+                await sleep_fn(jitter_delay(delay))
                 continue
             raise last
 

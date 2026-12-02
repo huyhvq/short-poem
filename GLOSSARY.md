@@ -7,7 +7,7 @@ Công cụ biến một bài thơ ngắn tiếng Việt thành audio đọc thơ
 ### Bài thơ và văn bản
 
 **Bài thơ**:
-Toàn bộ văn bản người dùng nhập cho một **Job**, gồm 4–8 **Dòng**.
+Toàn bộ văn bản thơ người dùng nhập cho một **Job**, gồm một hoặc nhiều **Khổ**.
 _Avoid_: Poem input, textarea content
 
 **Dòng**:
@@ -51,7 +51,7 @@ Danh sách có thứ tự các vị trí im lặng mong muốn trong **Bài thơ
 _Avoid_: Pause map, silence map
 
 **Nhấn**:
-Chỗ được viết HOA trong **Văn bản đọc** để model nhấn khi đọc; mặc định là **Tiếng** cuối **Dòng**, hoặc một span người dùng chọn.
+**Tiếng** được chọn có chủ đích (viết HOA trong **Văn bản đọc**) để tạo trọng âm khi đọc; không tự động áp lên cuối mọi **Dòng**.
 _Avoid_: Emphasis, stress
 
 **Văn bản gốc**:
@@ -59,15 +59,15 @@ Văn bản **Bài thơ** trước chuẩn hoá, dùng để hiển thị và đ�
 _Avoid_: Input text, raw text
 
 **Văn bản đọc**:
-Văn bản đã chuẩn hoá và **Respell**, là thứ TTS thực sự đọc.
+Văn bản đã chuẩn hoá và **Respell** (hoặc người dùng sửa tay sau bước chuẩn hoá), là thứ TTS thực sự đọc.
 _Avoid_: Speech text, TTS text
 
 **Respell**:
-Cách viết lại một **Từ** trong **Văn bản đọc** để model đọc đúng, không làm đổi **Văn bản gốc**.
+Cách viết lại một **Từ** trong **Văn bản đọc** để model đọc đúng mà không làm đổi **Văn bản gốc**, gồm tầng dùng chung và tầng theo **Job**.
 _Avoid_: Pronunciation, phonetic
 
 **Dẫn thơ**:
-Đoạn giới thiệu ngắn đọc trước **Bài thơ**, cùng **Giọng** và **Style** với bài thơ.
+Lời giới thiệu ngắn bằng văn xuôi đọc trước **Bài thơ**, dùng chung **Giọng** và hòa hợp sắc thái **Style** của **Job** theo lối tự sự.
 _Avoid_: Intro, mở bài
 
 ### Render và audio
@@ -77,8 +77,12 @@ Một lần render từ **Bài thơ** đến **Final**, có thể mở lại sau
 _Avoid_: Render, session, task
 
 **Take**:
-Một lần sinh audio cho toàn bộ **Bài thơ** qua một **Provider**; được chấm điểm và chọn độc lập.
+Một bản thu hoàn chỉnh của toàn bộ **Bài thơ** (sinh nguyên lượt hoặc ghép từ các **Phân khúc**); được chấm **Score** và chọn độc lập.
 _Avoid_: Bản, version
+
+**Phân khúc**:
+Một hoặc nhiều **Khổ** liền kề dùng làm đơn vị gọi TTS khi **Bài thơ** dài vượt ngưỡng một lượt đọc, sau đó được ghép nối mượt thành một **Take**.
+_Avoid_: Đoạn, chunk, part
 
 **Attempt**:
 Một lần gọi **Provider** trong một stage, có thể thành công hoặc fail; được ghi vào cost log của **Job**.
@@ -93,8 +97,8 @@ Danh tính giọng đọc gắn với một **Provider** và model, dùng cho c�
 _Avoid_: Voice, speaker
 
 **Style**:
-Cách đọc được giữ nguyên cho toàn bộ **Bài thơ** và **Dẫn thơ** trong một **Job**.
-_Avoid_: Tone, emotion prompt
+Sắc thái cảm xúc và nhịp độ biểu diễn xuyên suốt một **Job** (tách biệt với đặc điểm nhân khẩu học của **Giọng**).
+_Avoid_: Tone, emotion prompt, voice persona
 
 **Preset nhịp**:
 Cấu hình **Nhịp**, **Ngắt**, **Nghỉ dòng**, **Nghỉ khổ** cho từng **Thể thơ**.
@@ -103,6 +107,10 @@ _Avoid_: Style preset, rhythm preset
 **Preset mix**:
 Cấu hình reverb, nhạc nền, ducking và loudness cho **Final**.
 _Avoid_: Mix style, sound preset
+
+**Remix**:
+Việc kết hợp lại **Take** đang chọn và **Dẫn thơ** với **Preset mix** hoặc nhạc nền mới để tạo **Final** mà không gọi lại TTS, đồng thời giữ nguyên chế độ chọn **Take** hiện tại.
+_Avoid_: Re-mix, re-render mix
 
 **Final**:
 Audio cuối cùng của một **Job**, gồm **Dẫn thơ** (nếu có) và **Bài thơ** đã mix.

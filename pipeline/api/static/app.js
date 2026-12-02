@@ -1,16 +1,28 @@
 import {
   appendTakes,
+  auditionVoice,
+  deleteJob,
+  deleteMusicTrack,
+  getGlobalRespell,
   getHealth,
   getJob,
   getJobTextFile,
   getJobs,
+  getMusicTracks,
   getPresets,
+  getVoiceCatalog,
   previewPoem,
+  remixJob,
   retryIntro,
+  retryScore,
+  saveGlobalRespell,
+  saveVoice,
   selectTake,
   startRender,
   subscribeJobEvents,
   suggestIntro,
+  suggestRhythm,
+  uploadMusicTrack,
 } from "./api.js";
 import {
   DEFAULT_STYLE,
@@ -22,14 +34,22 @@ import {
   createInitialProgress,
   formatDuration,
   formatPauseKind,
+  formatRespellLines,
   formatUsd,
+  mergeRespellEntries,
+  parseRespellLines,
   progressFromJob,
 } from "./core.js";
+import { drawWaveformCanvas, loadAndDrawWaveform } from "./waveform.js";
 
 const state = {
   presets: null,
   health: null,
   jobs: [],
+  musicTracks: [],
+  voiceCatalog: [],
+  lastAudition: null,
+  globalRespell: {},
   activeJobId: null,
   activeJob: null,
   progress: createInitialProgress(3, true, null),
@@ -38,24 +58,68 @@ const state = {
   pollTimer: null,
   takesModule: null,
   recentModule: null,
+  rhythmConfig: null,
+  emphasis: null,
+  speechText: "",
+  normalizedSpeechText: "",
+  speechTextEdited: false,
+  lastPreview: null,
+  recentQuery: "",
+  recentStateFilter: "",
 };
 
 const el = {
   healthBanner: document.getElementById("health-banner"),
   renderForm: document.getElementById("render-form"),
   poemInput: document.getElementById("poem-input"),
+  poemGutter: document.getElementById("poem-gutter"),
+  poemFontSwitcher: document.getElementById("poem-font-switcher"),
   poemLineCount: document.getElementById("poem-line-count"),
   titleInput: document.getElementById("title-input"),
   authorInput: document.getElementById("author-input"),
   voiceSelect: document.getElementById("voice-select"),
+  voiceSampleBtn: document.getElementById("voice-sample-btn"),
+  voiceSamplePlayer: document.getElementById("voice-sample-player"),
+  catalogGenderFilter: document.getElementById("catalog-gender-filter"),
+  catalogPitchFilter: document.getElementById("catalog-pitch-filter"),
+  loadVoiceCatalogBtn: document.getElementById("load-voice-catalog-btn"),
+  catalogVoiceSelect: document.getElementById("catalog-voice-select"),
+  auditionVoiceBtn: document.getElementById("audition-voice-btn"),
+  auditionSampleInput: document.getElementById("audition-sample-input"),
+  auditionStatus: document.getElementById("audition-status"),
+  auditionPlayer: document.getElementById("audition-player"),
+  voiceSaveBox: document.getElementById("voice-save-box"),
+  saveVoiceLabel: document.getElementById("save-voice-label"),
+  saveVoiceF0Min: document.getElementById("save-voice-f0-min"),
+  saveVoiceF0Max: document.getElementById("save-voice-f0-max"),
+  saveVoiceNotes: document.getElementById("save-voice-notes"),
+  saveVoiceBtn: document.getElementById("save-voice-btn"),
   styleInput: document.getElementById("style-input"),
   rhythmSelect: document.getElementById("rhythm-select"),
+  suggestRhythmBtn: document.getElementById("suggest-rhythm-btn"),
+  rhythmSuggestStatus: document.getElementById("rhythm-suggest-status"),
+  markupGuideBody: document.getElementById("markup-guide-body"),
   mixPresetSelect: document.getElementById("mix-preset-select"),
+  musicSelect: document.getElementById("music-select"),
+  musicPreviewBtn: document.getElementById("music-preview-btn"),
+  musicUploadBtn: document.getElementById("music-upload-btn"),
+  musicUploadInput: document.getElementById("music-upload-input"),
+  musicDeleteBtn: document.getElementById("music-delete-btn"),
+  musicPreviewPlayer: document.getElementById("music-preview-player"),
+  musicStatus: document.getElementById("music-status"),
+  applyGlobalRespell: document.getElementById("apply-global-respell"),
+  jobRespellInput: document.getElementById("job-respell-input"),
+  respellMergedList: document.getElementById("respell-merged-list"),
+  globalRespellInput: document.getElementById("global-respell-input"),
+  saveGlobalRespellBtn: document.getElementById("save-global-respell-btn"),
+  respellStatus: document.getElementById("respell-status"),
   takesInput: document.getElementById("takes-input"),
+  bypassCache: document.getElementById("bypass-cache"),
   introEnabled: document.getElementById("intro-enabled"),
   introText: document.getElementById("intro-text"),
   suggestIntroBtn: document.getElementById("suggest-intro-btn"),
   introSuggestStatus: document.getElementById("intro-suggest-status"),
+  bootstrapError: document.getElementById("bootstrap-error"),
   formError: document.getElementById("form-error"),
   previewBtn: document.getElementById("preview-btn"),
   renderBtn: document.getElementById("render-btn"),
@@ -73,6 +137,11 @@ const el = {
   finalModeBadge: document.getElementById("final-mode-badge"),
   finalSummary: document.getElementById("final-summary"),
   finalPlayer: document.getElementById("final-player"),
+  finalTransport: document.getElementById("final-transport"),
+  finalPlayBtn: document.getElementById("final-play-btn"),
+  finalScrubber: document.getElementById("final-scrubber"),
+  finalWaveformCanvas: document.getElementById("final-waveform-canvas"),
+  finalTimecode: document.getElementById("final-timecode"),
   finalDownloads: document.getElementById("final-downloads"),
   downloadWav: document.getElementById("download-wav"),
   downloadMp3: document.getElementById("download-mp3"),
@@ -83,6 +152,8 @@ const el = {
   costTotal: document.getElementById("cost-total"),
   costAttemptNote: document.getElementById("cost-attempt-note"),
   errorsPanel: document.getElementById("errors-panel"),
+  recentSearchInput: document.getElementById("recent-search-input"),
+  recentStateFilter: document.getElementById("recent-state-filter"),
   recentPanel: document.getElementById("recent-panel"),
   recentRefreshBtn: document.getElementById("recent-refresh-btn"),
 };
@@ -106,7 +177,12 @@ function showFormError(message) {
   el.formError.classList.remove("hidden");
 }
 
+function readJobRespellParsed() {
+  return parseRespellLines(el.jobRespellInput ? el.jobRespellInput.value : "");
+}
+
 function readFormValues() {
+  const respellParsed = readJobRespellParsed();
   return {
     poem: el.poemInput.value,
     title: el.titleInput.value,
@@ -114,18 +190,39 @@ function readFormValues() {
     voice: el.voiceSelect.value,
     style: el.styleInput.value || DEFAULT_STYLE,
     rhythm: el.rhythmSelect.value,
+    rhythmConfig: state.rhythmConfig,
+    respell: respellParsed.ok ? respellParsed.entries : {},
+    respellError: respellParsed.ok ? null : respellParsed.error,
+    applyGlobalRespell: el.applyGlobalRespell ? el.applyGlobalRespell.checked : true,
+    speechText: state.speechText,
+    speechTextEdited: state.speechTextEdited,
+    emphasis: state.emphasis,
     mix_preset: el.mixPresetSelect.value,
+    music: el.musicSelect && el.musicSelect.value ? el.musicSelect.value : null,
     takes: Number(el.takesInput.value || 3),
+    bypassCache: Boolean(el.bypassCache && el.bypassCache.checked),
     introEnabled: el.introEnabled.checked,
     introText: el.introText.value,
   };
 }
 
+function syncPoemGutter() {
+  if (!el.poemGutter || !el.poemInput) return;
+  const lineCount = Math.max(6, String(el.poemInput.value || "").split(/\r?\n/).length);
+  const nums = [];
+  for (let i = 1; i <= lineCount; i += 1) {
+    nums.push(String(i).padStart(2, "0"));
+  }
+  el.poemGutter.textContent = nums.join("\n");
+  el.poemGutter.scrollTop = el.poemInput.scrollTop;
+}
+
 function updateLineCount() {
   const count = countPoemLines(el.poemInput.value);
-  el.poemLineCount.textContent = `${count} Dòng`;
+  el.poemLineCount.textContent = count > 32 ? `${count}/32 Dòng` : `${count} Dòng`;
   el.poemLineCount.className =
-    count >= 4 && count <= 8 ? "badge ok" : "badge warn";
+    count >= 4 && count <= 32 ? "badge ok mono-num" : "badge warn mono-num";
+  syncPoemGutter();
 }
 
 function renderHealth(health) {
@@ -161,13 +258,13 @@ function renderHealth(health) {
     pills
       .map(
         (item) =>
-          `<span class="pill ${item.ok ? "pill-ok" : "pill-bad"}">${escapeHtml(
+          `<span class="pill ${item.ok ? "pill-ok" : "pill-bad"}"><span class="pill-dot" aria-hidden="true"></span>${escapeHtml(
             item.label,
           )}: ${item.ok ? "OK" : "Thiếu"}</span>`,
       )
       .join("") +
     (warnings.length
-      ? `<span class="muted">${escapeHtml(warnings.join(" • "))}</span>`
+      ? `<span class="health-warn-text">${escapeHtml(warnings.join(" • "))}</span>`
       : "");
 }
 
@@ -183,15 +280,18 @@ function populateSelect(selectEl, items, selectedValue, mapOption) {
   }
 }
 
-function renderPresets(presets) {
-  state.presets = presets;
-  const voices = presets?.voices?.voices || [];
-  const selectedVoice = presets?.voices?.selected || "";
+function renderVoiceControls(voicesData) {
+  const voices = voicesData?.voices || [];
+  const selectedVoice = voicesData?.selected || el.voiceSelect.value || "";
   if (voices.length > 0) {
-    populateSelect(el.voiceSelect, voices, selectedVoice, (v) => ({
-      value: v.voice_id,
-      label: v.label ? `${v.label} (${v.voice_id})` : v.voice_id,
-    }));
+    populateSelect(el.voiceSelect, voices, selectedVoice, (v) => {
+      const meta = [v.gender, v.pitch].filter(Boolean).join("/");
+      const base = v.label || v.voice_id;
+      return {
+        value: v.voice_id,
+        label: meta ? `${base} [${meta}] (${v.voice_id})` : `${base} (${v.voice_id})`,
+      };
+    });
   } else {
     populateSelect(
       el.voiceSelect,
@@ -200,6 +300,105 @@ function renderPresets(presets) {
       (v) => ({ value: v.voice_id, label: v.label }),
     );
   }
+  syncVoiceSampleButton();
+}
+
+function syncVoiceSampleButton() {
+  if (!el.voiceSampleBtn) return;
+  const vid = el.voiceSelect.value;
+  const entry = (state.presets?.voices?.voices || []).find((v) => v.voice_id === vid);
+  el.voiceSampleBtn.disabled = !entry?.sample_available;
+}
+
+function renderMusicControls(tracks, preferredPath = null) {
+  state.musicTracks = Array.isArray(tracks) ? tracks : [];
+  if (!el.musicSelect) return;
+  const chosen =
+    preferredPath ||
+    el.musicSelect.value ||
+    state.musicTracks.find((t) => t.is_default)?.path ||
+    state.musicTracks[0]?.path ||
+    "";
+  const options = [...state.musicTracks];
+  if (chosen && !options.some((t) => t.path === chosen)) {
+    options.push({
+      path: chosen,
+      name: String(chosen).split("/").pop() || chosen,
+      is_default: false,
+      url: null,
+    });
+  }
+  if (options.length === 0) {
+    populateSelect(el.musicSelect, [{ path: "", name: "(Chưa có nhạc nền)" }], "", (t) => ({
+      value: t.path,
+      label: t.name,
+    }));
+  } else {
+    populateSelect(el.musicSelect, options, chosen, (t) => ({
+      value: t.path,
+      label: t.is_default ? `${t.name} (mặc định)` : t.name,
+    }));
+  }
+  syncMusicActionButtons();
+}
+
+function syncMusicActionButtons() {
+  if (!el.musicSelect) return;
+  const track = state.musicTracks.find((t) => t.path === el.musicSelect.value);
+  if (el.musicPreviewBtn) el.musicPreviewBtn.disabled = !track?.url;
+  if (el.musicDeleteBtn) el.musicDeleteBtn.disabled = !track || Boolean(track.is_default);
+}
+
+function renderMergedRespellChips() {
+  if (!el.respellMergedList) return;
+  const parsed = readJobRespellParsed();
+  if (!parsed.ok) {
+    el.respellMergedList.innerHTML = `<span class="hint-line">${escapeHtml(parsed.error)}</span>`;
+    return;
+  }
+  const applyGlobal = el.applyGlobalRespell ? el.applyGlobalRespell.checked : true;
+  const { items } = mergeRespellEntries(state.globalRespell, parsed.entries, applyGlobal);
+  if (items.length === 0) {
+    el.respellMergedList.innerHTML =
+      '<span class="hint-line">Chưa có quy tắc Respell nào đang áp dụng.</span>';
+    return;
+  }
+  el.respellMergedList.innerHTML = items
+    .map((item) => {
+      const cls =
+        item.origin === "disabled" ? "respell-chip is-disabled" : "respell-chip";
+      const tag =
+        item.origin === "global"
+          ? "global"
+          : item.origin === "overridden"
+            ? "ghi đè"
+            : item.origin === "disabled"
+              ? "đã bỏ qua"
+              : "bài này";
+      const skipBtn =
+        item.origin === "global"
+          ? `<button type="button" class="btn btn-secondary btn-xs" data-skip-respell="${escapeHtml(item.source)}">Bỏ qua</button>`
+          : "";
+      return `<span class="${cls}"><strong>${escapeHtml(item.source)}</strong> → ${escapeHtml(
+        item.target,
+      )} <span class="muted">(${tag})</span>${skipBtn}</span>`;
+    })
+    .join("");
+
+  for (const btn of el.respellMergedList.querySelectorAll("[data-skip-respell]")) {
+    btn.addEventListener("click", () => {
+      const source = btn.dataset.skipRespell;
+      if (!source || !el.jobRespellInput) return;
+      const existing = el.jobRespellInput.value.trim();
+      el.jobRespellInput.value = existing ? `${existing}\n${source} = ${source}` : `${source} = ${source}`;
+      renderMergedRespellChips();
+    });
+  }
+}
+
+function renderPresets(presets) {
+  state.presets = presets;
+  renderVoiceControls(presets?.voices);
 
   const rhythmPresets = presets?.rhythm?.presets || [];
   populateSelect(
@@ -229,10 +428,37 @@ function renderPresets(presets) {
   if (Number.isInteger(takesDefault) && takesDefault >= 1) {
     el.takesInput.value = String(takesDefault);
   }
+
+  renderMarkupGuide(presets?.markup_guide);
+  renderTakesSection();
+}
+
+function renderMarkupGuide(guide) {
+  if (!el.markupGuideBody || !guide) return;
+  const tags = Array.isArray(guide.poetry_ai_tags) ? guide.poetry_ai_tags : [];
+  const items = tags
+    .map(
+      (item) =>
+        `<li><code>${escapeHtml(item.tag)}</code>: ${escapeHtml(item.role)}</li>`,
+    )
+    .join("");
+  el.markupGuideBody.innerHTML = `
+    <div>${escapeHtml(guide.syntax || "")}</div>
+    ${items ? `<ul class="markup-guide-list">${items}</ul>` : ""}
+    ${guide.emphasis_rule ? `<div>${escapeHtml(guide.emphasis_rule)}</div>` : ""}
+  `;
 }
 
 function renderPreview(preview) {
   if (!preview) return;
+  state.lastPreview = preview;
+  state.normalizedSpeechText = preview.normalized_speech_text || preview.speech_text || "";
+  if (!state.speechTextEdited) {
+    state.speechText = preview.speech_text || "";
+  } else if (preview.speech_text_edited && preview.speech_text) {
+    state.speechText = preview.speech_text;
+  }
+
   el.previewMeterBadge.textContent = `${preview.meter_label || preview.meter} • ${
     (preview.syllable_counts || []).length
   } Dòng`;
@@ -246,14 +472,21 @@ function renderPreview(preview) {
           .join("<br />")}</div>`
       : "";
 
+  const respellEntries = Object.entries(preview.respell_applied || {});
+  const respellNoteHtml = respellEntries.length
+    ? `<div class="hint-line">Respell đang áp (${respellEntries.length}): ${respellEntries
+        .map(([k, v]) => `<code>${escapeHtml(k)} → ${escapeHtml(v)}</code>`)
+        .join(", ")}</div>`
+    : "";
+
   const pauseItems = (preview.pause_plan || [])
     .map(
       (p) =>
-        `<li>Dòng ${Number(p.line_index) + 1}, sau Tiếng ${
+        `<li><span class="pause-pos">Dòng ${Number(p.line_index) + 1}, sau Tiếng ${
           p.syllable_position
-        }: <strong>${escapeHtml(formatPauseKind(p.kind))}</strong> (${Number(
-          p.target_seconds,
-        ).toFixed(2)}s)</li>`,
+        }</span><span class="pause-meta"><span class="pause-kind-pill">${escapeHtml(
+          formatPauseKind(p.kind),
+        )}</span><span class="pause-sec">${Number(p.target_seconds).toFixed(2)}s</span></span></li>`,
     )
     .join("");
 
@@ -263,26 +496,103 @@ function renderPreview(preview) {
       } Take • ${escapeHtml(preview.cost_basis?.model || "TTS")})`
     : "Chưa có bảng giá TTS";
 
+  const editedBadge = `<span id="speech-edited-badge" class="badge warn ${
+    state.speechTextEdited ? "" : "hidden"
+  }">Đang dùng Văn bản đọc sửa tay</span>`;
+
   el.previewPanel.innerHTML = `
-    <div class="hint-line">
-      Tiếng mỗi Dòng: <strong>${escapeHtml(
-        (preview.syllable_counts || []).join(" / ") || "0",
-      )}</strong>
-      • Thời lượng ước tính: <strong>${escapeHtml(
-        formatDuration(preview.estimated_duration_s),
-      )}</strong>
-      • Cost ước tính: <strong>${costText}</strong>
+    <div class="preview-kpis">
+      <div class="preview-kpi">
+        <span class="preview-kpi-label">Tiếng mỗi Dòng</span>
+        <strong class="preview-kpi-value mono-num">${escapeHtml(
+          (preview.syllable_counts || []).join(" / ") || "0",
+        )}</strong>
+      </div>
+      <div class="preview-kpi">
+        <span class="preview-kpi-label">Thời lượng ước tính</span>
+        <strong class="preview-kpi-value mono-num">${escapeHtml(
+          formatDuration(preview.estimated_duration_s),
+        )}</strong>
+      </div>
+      <div class="preview-kpi">
+        <span class="preview-kpi-label">Cost ước tính</span>
+        <strong class="preview-kpi-value mono-num">${costText}</strong>
+      </div>
     </div>
     ${warningsHtml}
+    ${respellNoteHtml}
     <div>
-      <div class="field-label">Văn bản đọc</div>
-      <pre class="code-block">${escapeHtml(preview.speech_text || "")}</pre>
+      <div class="intro-head">
+        <span class="field-label">Văn bản đọc (sửa trực tiếp được trước khi Render)</span>
+        ${editedBadge}
+      </div>
+      <div class="speech-editor-bar">
+        <button type="button" class="btn btn-secondary btn-xs" data-insert-tag="<short pause>">+ &lt;short pause&gt;</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-insert-tag="<long pause>">+ &lt;long pause&gt;</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-insert-tag="<breath>">+ &lt;breath&gt;</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-insert-tag="<sigh>">+ &lt;sigh&gt;</button>
+        <button type="button" id="reset-speech-text-btn" class="btn btn-secondary btn-xs" ${
+          state.speechTextEdited ? "" : "disabled"
+        }>Tạo lại từ Normalize</button>
+      </div>
+      <textarea id="speech-text-editor" class="speech-editor-textarea" rows="4">${escapeHtml(
+        state.speechText || "",
+      )}</textarea>
     </div>
     <div>
       <div class="field-label">Pause plan (${(preview.pause_plan || []).length} điểm)</div>
       <ol class="pause-list">${pauseItems || '<li class="muted">Không có điểm nghỉ.</li>'}</ol>
     </div>
   `;
+
+  const editor = document.getElementById("speech-text-editor");
+  const editedBadgeEl = document.getElementById("speech-edited-badge");
+  const resetBtn = document.getElementById("reset-speech-text-btn");
+  if (editor) {
+    editor.addEventListener("input", () => {
+      state.speechText = editor.value;
+      state.speechTextEdited = editor.value.trim() !== state.normalizedSpeechText.trim();
+      if (editedBadgeEl) editedBadgeEl.classList.toggle("hidden", !state.speechTextEdited);
+      if (resetBtn) resetBtn.disabled = !state.speechTextEdited;
+    });
+  }
+  for (const btn of el.previewPanel.querySelectorAll("[data-insert-tag]")) {
+    btn.addEventListener("click", () => {
+      if (!editor) return;
+      const tag = btn.dataset.insertTag || "";
+      const start = editor.selectionStart ?? editor.value.length;
+      const end = editor.selectionEnd ?? editor.value.length;
+      const before = editor.value.slice(0, start);
+      const after = editor.value.slice(end);
+      const padLeft = before && !before.endsWith(" ") ? " " : "";
+      const padRight = after && !after.startsWith(" ") ? " " : "";
+      editor.value = `${before}${padLeft}${tag}${padRight}${after}`;
+      const caret = (before + padLeft + tag).length;
+      editor.focus();
+      editor.setSelectionRange(caret, caret);
+      editor.dispatchEvent(new Event("input"));
+    });
+  }
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      state.speechTextEdited = false;
+      state.speechText = "";
+      handlePreview();
+    });
+  }
+}
+
+function renderStageNodeIcon(status) {
+  if (status === "done") {
+    return '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>';
+  }
+  if (status === "failed") {
+    return '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>';
+  }
+  if (status === "skipped") {
+    return '<svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12" /></svg>';
+  }
+  return '<span class="stage-dot" aria-hidden="true"></span>';
 }
 
 function renderProgress() {
@@ -299,11 +609,11 @@ function renderProgress() {
             : "";
 
   el.jobStateBadge.textContent = prog.job_id ? prog.state : "Chưa có Job";
-  el.jobStateBadge.className = `badge ${badgeClass}`.trim();
+  el.jobStateBadge.className = `badge mono-num ${badgeClass}`.trim();
 
   if (prog.job_id) {
     const title = state.activeJob?.title ? ` — ${state.activeJob.title}` : "";
-    el.jobMeta.textContent = `Job: ${prog.job_id}${title}`;
+    el.jobMeta.textContent = `${prog.job_id}${title}`;
     el.jobMeta.classList.remove("muted");
   } else {
     el.jobMeta.textContent = "Chưa chọn hoặc khởi chạy Job nào.";
@@ -316,26 +626,194 @@ function renderProgress() {
 
   el.stageList.innerHTML = STAGE_META.map(({ key, label }) => {
     const st = prog.stages[key] || { status: "pending", done: 0, total: 1 };
-    const countStr =
-      key === "takes" ? `${st.done}/${st.total}` : `${st.done}/${st.total}`;
-    const errPart = st.error ? ` — ${escapeHtml(st.error)}` : "";
+    const countStr = st.status === "skipped" ? "skip" : st.status === "failed" ? "lỗi" : `${st.done}/${st.total}`;
+    const titleAttr = st.error ? `${label}: ${st.error}` : `${label}: ${st.status} (${st.done}/${st.total})`;
     return `
-      <li class="stage-item">
+      <li class="stage-item" data-status="${escapeHtml(st.status)}" title="${escapeHtml(titleAttr)}">
+        <span class="stage-node" aria-hidden="true">${renderStageNodeIcon(st.status)}</span>
         <span class="stage-name">${escapeHtml(label)}</span>
-        <span class="stage-detail">${escapeHtml(st.status)} (${escapeHtml(
-          countStr,
-        )})${errPart}</span>
+        <span class="stage-badge">${escapeHtml(countStr)}</span>
       </li>
     `;
   }).join("");
 }
 
+const FINAL_WAVE_STYLE = {
+  background: "#0b0c0e",
+  color: "#525866",
+  playedColor: "#f59e0b",
+};
+
+const finalTransportState = {
+  url: null,
+  peaks: null,
+  dragging: false,
+};
+
+// Peaks keyed by URL (the URL carries ?v=<updated_at>, so a new Final gets new peaks).
+const finalPeaksCache = new Map();
+
+function formatMmSs(seconds) {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num < 0) return "00:00";
+  const whole = Math.floor(num);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function syncFinalTransportUi() {
+  const audio = el.finalPlayer;
+  if (!audio) return;
+  const hasSrc = Boolean(finalTransportState.url);
+  const isPlaying = hasSrc && !audio.paused && !audio.ended;
+  const duration =
+    Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : Number(state.activeJob?.final?.duration_s || 0);
+  const current = hasSrc && Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  const ratio = duration > 0 ? Math.min(1, Math.max(0, current / duration)) : 0;
+
+  if (el.finalTransport) {
+    el.finalTransport.classList.toggle("is-disabled", !hasSrc);
+  }
+  if (el.finalPlayBtn) {
+    el.finalPlayBtn.disabled = !hasSrc;
+    el.finalPlayBtn.classList.toggle("is-playing", isPlaying);
+    const playIcon = el.finalPlayBtn.querySelector(".icon-play");
+    const pauseIcon = el.finalPlayBtn.querySelector(".icon-pause");
+    if (playIcon) playIcon.classList.toggle("hidden", isPlaying);
+    if (pauseIcon) pauseIcon.classList.toggle("hidden", !isPlaying);
+  }
+  if (el.finalTimecode) {
+    el.finalTimecode.textContent = `${formatMmSs(current)} / ${formatMmSs(duration)}`;
+  }
+  if (el.finalScrubber) {
+    el.finalScrubber.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+  }
+  if (el.finalWaveformCanvas) {
+    // Empty peaks draw a flat baseline; never invent an audio shape.
+    drawWaveformCanvas(el.finalWaveformCanvas, finalTransportState.peaks || [], {
+      ...FINAL_WAVE_STYLE,
+      playedRatio: ratio,
+    });
+  }
+}
+
+function seekFinalAudioFromClientX(clientX) {
+  const audio = el.finalPlayer;
+  if (!audio || !el.finalScrubber || !finalTransportState.url) return;
+  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+  if (!duration) return;
+  const rect = el.finalScrubber.getBoundingClientRect();
+  if (!rect || rect.width <= 0) return;
+  const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  audio.currentTime = ratio * duration;
+  syncFinalTransportUi();
+}
+
+function bindFinalTransport() {
+  const audio = el.finalPlayer;
+  if (!audio) return;
+
+  el.finalPlayBtn?.addEventListener("click", () => {
+    if (!finalTransportState.url) return;
+    if (audio.paused) {
+      audio.play?.().catch(() => {});
+    } else {
+      audio.pause?.();
+    }
+  });
+
+  el.finalScrubber?.addEventListener("pointerdown", (ev) => {
+    if (!finalTransportState.url) return;
+    finalTransportState.dragging = true;
+    el.finalScrubber.setPointerCapture?.(ev.pointerId);
+    seekFinalAudioFromClientX(ev.clientX);
+  });
+
+  el.finalScrubber?.addEventListener("pointermove", (ev) => {
+    if (!finalTransportState.dragging) return;
+    seekFinalAudioFromClientX(ev.clientX);
+  });
+
+  el.finalScrubber?.addEventListener("pointerup", (ev) => {
+    if (!finalTransportState.dragging) return;
+    finalTransportState.dragging = false;
+    el.finalScrubber.releasePointerCapture?.(ev.pointerId);
+  });
+
+  el.finalScrubber?.addEventListener("pointercancel", () => {
+    finalTransportState.dragging = false;
+  });
+
+  el.finalScrubber?.addEventListener("keydown", (ev) => {
+    if (!finalTransportState.url || !audio.duration) return;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      audio.currentTime = Math.max(0, audio.currentTime - 5);
+      syncFinalTransportUi();
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      audio.currentTime = Math.min(audio.duration, audio.currentTime + 5);
+      syncFinalTransportUi();
+    } else if (ev.key === " " || ev.key === "Enter") {
+      ev.preventDefault();
+      if (audio.paused) audio.play?.().catch(() => {});
+      else audio.pause?.();
+    }
+  });
+
+  for (const evtName of ["play", "pause", "ended", "loadedmetadata", "timeupdate"]) {
+    audio.addEventListener(evtName, syncFinalTransportUi);
+  }
+  syncFinalTransportUi();
+}
+
+function resetFinalTransport() {
+  finalTransportState.url = null;
+  finalTransportState.peaks = null;
+  el.finalPlayer.removeAttribute("src");
+  el.finalPlayer.load();
+  syncFinalTransportUi();
+}
+
+function loadFinalTransportSource(srcUrl) {
+  finalTransportState.url = srcUrl;
+  finalTransportState.peaks = finalPeaksCache.get(srcUrl) || null;
+  el.finalPlayer.src = srcUrl;
+  syncFinalTransportUi();
+
+  if (!el.finalWaveformCanvas || finalTransportState.peaks) return;
+
+  loadAndDrawWaveform({
+    audioUrl: srcUrl,
+    canvas: el.finalWaveformCanvas,
+    binCount: 96,
+    style: FINAL_WAVE_STYLE,
+  })
+    .then((res) => {
+      if (finalTransportState.url !== srcUrl) return;
+      if (res && Array.isArray(res.peaks)) {
+        finalPeaksCache.set(srcUrl, res.peaks);
+        finalTransportState.peaks = res.peaks;
+      }
+      syncFinalTransportUi();
+    })
+    .catch(() => {
+      // Leave the flat baseline; a failed decode must not become a fake waveform.
+      if (finalTransportState.url !== srcUrl) return;
+      syncFinalTransportUi();
+    });
+}
+
 function renderFinalPanel(job) {
+  const finalPanelEl = document.getElementById("final-panel");
   if (!job) {
+    if (finalPanelEl) finalPanelEl.classList.remove("is-ready");
     el.finalModeBadge.classList.add("hidden");
     el.finalSummary.textContent = "Chưa có Final audio.";
-    el.finalPlayer.removeAttribute("src");
-    el.finalPlayer.load();
+    resetFinalTransport();
     el.finalDownloads.classList.add("hidden");
     return;
   }
@@ -356,6 +834,7 @@ function renderFinalPanel(job) {
   const playUrl = mp3Url || wavUrl;
 
   if (playUrl) {
+    if (finalPanelEl) finalPanelEl.classList.add("is-ready");
     const takeLabel =
       job.selected_take !== null && job.selected_take !== undefined
         ? `Take #${Number(job.selected_take) + 1}`
@@ -369,7 +848,7 @@ function renderFinalPanel(job) {
       .join(" • ");
 
     const versionTag = encodeURIComponent(job.updated_at || Date.now());
-    el.finalPlayer.src = `${playUrl}?v=${versionTag}`;
+    loadFinalTransportSource(`${playUrl}?v=${versionTag}`);
 
     if (wavUrl) {
       el.downloadWav.href = wavUrl;
@@ -385,12 +864,12 @@ function renderFinalPanel(job) {
     }
     el.finalDownloads.classList.remove("hidden");
   } else {
+    if (finalPanelEl) finalPanelEl.classList.remove("is-ready");
     el.finalSummary.textContent =
       job.state === "running" || job.state === "queued"
         ? "Đang xử lý Final…"
         : "Job này chưa có Final audio.";
-    el.finalPlayer.removeAttribute("src");
-    el.finalPlayer.load();
+    resetFinalTransport();
     el.finalDownloads.classList.add("hidden");
   }
 }
@@ -535,10 +1014,12 @@ function renderTakesSection() {
     state.takesModule.renderTakesPanel(el.takesPanel, {
       job: state.activeJob,
       presets: state.presets,
+      musicTracks: state.musicTracks,
       busy: state.busy,
       onSelectTake: handleSelectTake,
       onRemix: handleRemix,
       onAppendTakes: handleAppendTakes,
+      onRetryScore: handleRetryScore,
     });
     return;
   }
@@ -577,12 +1058,14 @@ function renderTakesSection() {
 
 function renderRecentSection() {
   if (state.recentModule?.renderRecentPanel) {
-    const outerHead = el.recentPanel.previousElementSibling;
-    if (outerHead) outerHead.classList.add("hidden");
     state.recentModule.renderRecentPanel(el.recentPanel, {
       jobs: state.jobs,
       activeJobId: state.activeJobId,
+      query: state.recentQuery,
+      stateFilter: state.recentStateFilter,
+      showHeader: false,
       onSelectJob: openJob,
+      onDeleteJob: handleDeleteJob,
       onRefresh: refreshRecentJobs,
     });
     return;
@@ -624,6 +1107,9 @@ function setActiveJob(job) {
   ) {
     el.mixPresetSelect.value = job.mix_preset;
   }
+  if (job?.music && el.musicSelect) {
+    renderMusicControls(state.musicTracks, job.music);
+  }
   state.progress = progressFromJob(job);
   renderProgress();
   renderFinalPanel(job);
@@ -638,7 +1124,17 @@ function setBusy(nextBusy) {
   el.renderBtn.disabled = nextBusy;
   el.previewBtn.disabled = nextBusy;
   el.suggestIntroBtn.disabled = nextBusy;
+  el.suggestRhythmBtn.disabled = nextBusy;
   renderTakesSection();
+}
+
+function revealProgressOnNarrow() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+  if (!window.matchMedia("(max-width: 1099px)").matches) return;
+  const target = document.getElementById("progress-panel");
+  if (!target || typeof target.scrollIntoView !== "function") return;
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  target.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
 }
 
 function stopSse() {
@@ -689,7 +1185,7 @@ function attachSse(jobId) {
 
 async function refreshRecentJobs() {
   try {
-    const data = await getJobs(20);
+    const data = await getJobs({ limit: 50 });
     state.jobs = data?.jobs || [];
     renderRecentSection();
   } catch (err) {
@@ -709,16 +1205,34 @@ function hydrateFormFromJob(job, poemText) {
   el.authorInput.value = job.author || "";
   if (job.voice && [...el.voiceSelect.options].some((o) => o.value === job.voice)) {
     el.voiceSelect.value = job.voice;
+    syncVoiceSampleButton();
   }
   if (job.style) el.styleInput.value = job.style;
   if (job.rhythm && [...el.rhythmSelect.options].some((o) => o.value === job.rhythm)) {
     el.rhythmSelect.value = job.rhythm;
   }
+  state.rhythmConfig = job.rhythm_config || null;
+  state.emphasis = Array.isArray(job.emphasis) ? job.emphasis : null;
+  if (el.applyGlobalRespell) {
+    el.applyGlobalRespell.checked = job.apply_global_respell !== false;
+  }
+  if (el.jobRespellInput) {
+    el.jobRespellInput.value = formatRespellLines(job.respell || {});
+  }
+  renderMergedRespellChips();
+  state.speechTextEdited = Boolean(job.speech_text_edited);
+  state.speechText = job.speech_text || "";
+  el.rhythmSuggestStatus.textContent = state.rhythmConfig
+    ? "Đang dùng nhịp gợi ý AI của Job."
+    : "";
   if (
     job.mix_preset &&
     [...el.mixPresetSelect.options].some((o) => o.value === job.mix_preset)
   ) {
     el.mixPresetSelect.value = job.mix_preset;
+  }
+  if (job.music) {
+    renderMusicControls(state.musicTracks, job.music);
   }
   const count = job.takes_requested ?? job.takes?.length;
   if (count) el.takesInput.value = String(count);
@@ -728,10 +1242,30 @@ function hydrateFormFromJob(job, poemText) {
   }
 }
 
+function markJobLoading(jobId) {
+  state.activeJobId = jobId;
+  state.activeJob = null;
+  // Mark the clicked history row active before the manifest arrives.
+  renderRecentSection();
+  el.jobMeta.textContent = `${jobId} — đang tải…`;
+  el.jobMeta.classList.remove("muted");
+  el.jobStateBadge.textContent = "Đang tải";
+  el.jobStateBadge.className = "badge mono-num";
+  el.progressPercent.textContent = "…";
+  el.stageList.innerHTML = "";
+  el.takesPanel.innerHTML = '<p class="muted empty-hint">Đang tải Job…</p>';
+  el.finalSummary.textContent = "Đang tải Job…";
+  resetFinalTransport();
+  el.finalDownloads.classList.add("hidden");
+  el.errorsPanel.innerHTML = '<p class="muted">Đang tải Job…</p>';
+}
+
 async function openJob(jobId) {
   if (!jobId) return;
   showFormError("");
   stopSse();
+  setBusy(false);
+  markJobLoading(jobId);
   try {
     const [job, poemText] = await Promise.all([
       getJob(jobId),
@@ -745,6 +1279,10 @@ async function openJob(jobId) {
     }
   } catch (err) {
     showFormError(err.message);
+    el.jobMeta.textContent = `${jobId} — tải lỗi`;
+    el.takesPanel.innerHTML = `<p class="muted empty-hint">Không tải được Job ${escapeHtml(jobId)}.</p>`;
+    el.finalSummary.textContent = "Không tải được Job.";
+    el.errorsPanel.innerHTML = `<p class="muted">Không tải được Job ${escapeHtml(jobId)}.</p>`;
   }
 }
 
@@ -775,6 +1313,62 @@ async function handleSuggestIntro() {
   }
 }
 
+async function handleSuggestRhythm() {
+  showFormError("");
+  const form = readFormValues();
+  if (!form.poem.trim()) {
+    showFormError("Vui lòng nhập Bài thơ trước khi gợi ý nhịp.");
+    return;
+  }
+  if (form.respellError) {
+    showFormError(form.respellError);
+    return;
+  }
+  el.suggestRhythmBtn.disabled = true;
+  el.rhythmSuggestStatus.textContent = "Đang gợi ý nhịp tự nhiên…";
+  try {
+    const res = await suggestRhythm({
+      poem: form.poem,
+      title: form.title,
+      author: form.author,
+      respell: form.respell,
+      apply_global_respell: form.applyGlobalRespell,
+      takes: Number(form.takes) || 1,
+    });
+    if (res.preset && [...el.rhythmSelect.options].some((o) => o.value === res.preset)) {
+      el.rhythmSelect.value = res.preset;
+    }
+    state.rhythmConfig = res.rhythm_config || null;
+    state.emphasis = Array.isArray(res.emphasis) ? res.emphasis : null;
+    let styleNote = "";
+    if (
+      res.style_hint &&
+      (!el.styleInput.value.trim() || el.styleInput.value.trim() === DEFAULT_STYLE)
+    ) {
+      el.styleInput.value = res.style_hint;
+      styleNote = " • đã chỉnh Style tiết chế";
+    }
+    if (res.preview) {
+      renderPreview(res.preview);
+    }
+    const markupTags = Array.isArray(res.markup_tags) ? res.markup_tags : [];
+    const markupNote = markupTags.length
+      ? ` • +${markupTags.length} tag (${markupTags.map((t) => t.tag).join(", ")})`
+      : "";
+    const manualNote = state.speechTextEdited
+      ? " • đang giữ Văn bản đọc sửa tay"
+      : "";
+    const reasonText = res.reason ? `: ${res.reason}` : "";
+    el.rhythmSuggestStatus.textContent = `Đã gợi ý nhịp ${
+      res.preset || "tu_nhien"
+    } (${formatUsd(res.cost_usd)})${markupNote}${styleNote}${manualNote}${reasonText}`;
+  } catch (err) {
+    el.rhythmSuggestStatus.textContent = `Gợi ý nhịp lỗi: ${err.message}`;
+  } finally {
+    el.suggestRhythmBtn.disabled = state.busy;
+  }
+}
+
 async function handlePreview() {
   showFormError("");
   const form = readFormValues();
@@ -782,28 +1376,49 @@ async function handlePreview() {
     showFormError("Vui lòng nhập Bài thơ để xem trước.");
     return;
   }
+  if (form.respellError) {
+    showFormError(form.respellError);
+    return;
+  }
+  const previewLabelEl = el.previewBtn.querySelector("span");
+  const originalPreviewLabel = previewLabelEl ? previewLabelEl.textContent : "";
   el.previewBtn.disabled = true;
+  el.previewBtn.setAttribute("aria-busy", "true");
+  if (previewLabelEl) previewLabelEl.textContent = "Đang xem trước…";
   try {
     const data = await previewPoem({
       poem: form.poem,
       title: form.title,
       author: form.author,
       rhythm: form.rhythm || null,
+      rhythm_config: state.rhythmConfig,
+      respell: form.respell,
+      apply_global_respell: form.applyGlobalRespell,
+      speech_text: state.speechTextEdited && state.speechText.trim() ? state.speechText : null,
+      emphasis: state.emphasis,
       takes: Number(form.takes) || 1,
     });
     renderPreview(data);
+    el.previewPanel.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
   } catch (err) {
     showFormError(err.message);
   } finally {
     el.previewBtn.disabled = state.busy;
+    el.previewBtn.removeAttribute("aria-busy");
+    if (previewLabelEl) previewLabelEl.textContent = originalPreviewLabel;
   }
 }
 
 async function handleRenderSubmit(event) {
   event.preventDefault();
   showFormError("");
+  const form = readFormValues();
+  if (form.respellError) {
+    showFormError(form.respellError);
+    return;
+  }
   const maxTakes = Number(state.presets?.takes?.max || el.takesInput.max || 5);
-  const built = buildRenderPayload(readFormValues(), { maxTakes });
+  const built = buildRenderPayload(form, { maxTakes });
   if (!built.ok) {
     showFormError(built.error);
     return;
@@ -821,6 +1436,7 @@ async function handleRenderSubmit(event) {
       created.job_id,
     );
     renderProgress();
+    revealProgressOnNarrow();
     renderFinalPanel(null);
     renderCostPanel(null);
     renderErrorsAndScoresPanel(null);
@@ -832,7 +1448,204 @@ async function handleRenderSubmit(event) {
   }
 }
 
-async function handleSelectTake(takeIndex, mixPreset) {
+async function handleSaveGlobalRespell() {
+  const parsed = parseRespellLines(el.globalRespellInput ? el.globalRespellInput.value : "");
+  if (!parsed.ok) {
+    if (el.respellStatus) el.respellStatus.textContent = parsed.error;
+    return;
+  }
+  el.saveGlobalRespellBtn.disabled = true;
+  try {
+    const res = await saveGlobalRespell(parsed.entries);
+    state.globalRespell = res?.entries || {};
+    if (el.globalRespellInput) {
+      el.globalRespellInput.value = formatRespellLines(state.globalRespell);
+    }
+    renderMergedRespellChips();
+    if (el.respellStatus) {
+      el.respellStatus.textContent = `Đã lưu ${Object.keys(state.globalRespell).length} cặp Respell Global.`;
+    }
+  } catch (err) {
+    if (el.respellStatus) el.respellStatus.textContent = `Lỗi lưu Global: ${err.message}`;
+  } finally {
+    el.saveGlobalRespellBtn.disabled = false;
+  }
+}
+
+async function refreshMusicLibrary(preferredPath = null) {
+  try {
+    const data = await getMusicTracks();
+    renderMusicControls(data?.tracks || [], preferredPath);
+    renderTakesSection();
+  } catch (err) {
+    if (el.musicStatus) el.musicStatus.textContent = `Không tải được kho nhạc: ${err.message}`;
+  }
+}
+
+function handleMusicPreview() {
+  if (!el.musicSelect || !el.musicPreviewPlayer) return;
+  const track = state.musicTracks.find((t) => t.path === el.musicSelect.value);
+  if (!track?.url) return;
+  el.musicPreviewPlayer.src = track.url;
+  el.musicPreviewPlayer.classList.remove("hidden");
+  el.musicPreviewPlayer.play?.().catch(() => {});
+}
+
+async function handleMusicUpload(event) {
+  const file = event.target?.files?.[0];
+  if (!file) return;
+  if (el.musicStatus) el.musicStatus.textContent = `Đang upload ${file.name}…`;
+  try {
+    const res = await uploadMusicTrack(file);
+    const track = res?.track;
+    await refreshMusicLibrary(track?.path || null);
+    const health = await getHealth().catch(() => null);
+    if (health) renderHealth(health);
+    if (el.musicStatus) {
+      el.musicStatus.textContent = `Đã upload: ${track?.name || file.name}`;
+    }
+  } catch (err) {
+    if (el.musicStatus) el.musicStatus.textContent = `Upload lỗi: ${err.message}`;
+  } finally {
+    event.target.value = "";
+  }
+}
+
+async function handleMusicDelete() {
+  if (!el.musicSelect) return;
+  const track = state.musicTracks.find((t) => t.path === el.musicSelect.value);
+  if (!track || track.is_default) return;
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    if (!window.confirm(`Xoá nhạc nền "${track.name}" khỏi thư mục music/?`)) return;
+  }
+  try {
+    await deleteMusicTrack(track.name);
+    await refreshMusicLibrary();
+    if (el.musicStatus) el.musicStatus.textContent = `Đã xoá ${track.name}.`;
+  } catch (err) {
+    if (el.musicStatus) el.musicStatus.textContent = `Xoá nhạc lỗi: ${err.message}`;
+  }
+}
+
+function handleVoiceSamplePlay() {
+  if (!el.voiceSelect || !el.voiceSamplePlayer) return;
+  const entry = (state.presets?.voices?.voices || []).find(
+    (v) => v.voice_id === el.voiceSelect.value,
+  );
+  if (!entry?.sample_url) return;
+  el.voiceSamplePlayer.src = `${entry.sample_url}?t=${Date.now()}`;
+  el.voiceSamplePlayer.classList.remove("hidden");
+  el.voiceSamplePlayer.play?.().catch(() => {});
+}
+
+async function handleLoadVoiceCatalog() {
+  if (!el.auditionStatus) return;
+  el.loadVoiceCatalogBtn.disabled = true;
+  el.auditionStatus.textContent = "Đang tải catalog giọng vi-VN…";
+  try {
+    const res = await getVoiceCatalog({
+      gender: el.catalogGenderFilter?.value || "",
+      pitch: el.catalogPitchFilter?.value || "",
+    });
+    const list = res?.voices || [];
+    state.voiceCatalog = list;
+    if (list.length === 0) {
+      populateSelect(
+        el.catalogVoiceSelect,
+        [{ id: "", display_name: "(Không có giọng khớp bộ lọc)" }],
+        "",
+        (v) => ({ value: v.id, label: v.display_name }),
+      );
+      el.auditionVoiceBtn.disabled = true;
+      el.auditionStatus.textContent = "Không tìm thấy giọng khớp bộ lọc.";
+    } else {
+      populateSelect(el.catalogVoiceSelect, list, list[0].id, (v) => {
+        const meta = [v.gender, v.pitch, v.persona].filter(Boolean).join(" • ");
+        const savedNote = v.saved ? " [đã lưu]" : "";
+        const name = v.display_name || v.id;
+        return {
+          value: v.id,
+          label: `${name} (${v.id})${meta ? ` — ${meta}` : ""}${savedNote}`,
+        };
+      });
+      el.auditionVoiceBtn.disabled = false;
+      el.auditionStatus.textContent = `Tìm thấy ${list.length} giọng vi-VN.`;
+    }
+  } catch (err) {
+    el.auditionStatus.textContent = `Lỗi tải catalog: ${err.message}`;
+  } finally {
+    el.loadVoiceCatalogBtn.disabled = false;
+  }
+}
+
+async function handleAuditionVoice() {
+  const voiceId = el.catalogVoiceSelect?.value;
+  if (!voiceId) return;
+  el.auditionVoiceBtn.disabled = true;
+  el.auditionStatus.textContent = `Đang sinh câu audition cho ${voiceId}…`;
+  try {
+    const res = await auditionVoice({
+      voice_id: voiceId,
+      style: el.styleInput.value || DEFAULT_STYLE,
+      sample: el.auditionSampleInput?.value || "",
+    });
+    const candidate = state.voiceCatalog.find((v) => v.id === voiceId) || {};
+    state.lastAudition = { ...res, candidate };
+    if (el.auditionPlayer && res.audio_url) {
+      el.auditionPlayer.src = `${res.audio_url}?t=${Date.now()}`;
+      el.auditionPlayer.classList.remove("hidden");
+      el.auditionPlayer.play?.().catch(() => {});
+    }
+    const band = Array.isArray(res.suggested_f0_band) ? res.suggested_f0_band : [120, 220];
+    if (el.saveVoiceLabel) {
+      el.saveVoiceLabel.value = candidate.display_name || voiceId;
+    }
+    if (el.saveVoiceF0Min) el.saveVoiceF0Min.value = String(band[0]);
+    if (el.saveVoiceF0Max) el.saveVoiceF0Max.value = String(band[1]);
+    if (el.saveVoiceNotes) el.saveVoiceNotes.value = candidate.description || "";
+    if (el.voiceSaveBox) el.voiceSaveBox.classList.remove("hidden");
+    const f0Text = res.f0_median_hz != null ? `${res.f0_median_hz} Hz` : "N/A";
+    el.auditionStatus.textContent = `Audition xong (${formatUsd(
+      res.cost_usd,
+    )}) • F0 median: ${f0Text} • Gợi ý band: [${band[0]}, ${band[1]}] Hz`;
+  } catch (err) {
+    el.auditionStatus.textContent = `Audition lỗi: ${err.message}`;
+  } finally {
+    el.auditionVoiceBtn.disabled = false;
+  }
+}
+
+async function handleSaveVoice() {
+  const voiceId = state.lastAudition?.voice_id || el.catalogVoiceSelect?.value;
+  if (!voiceId) return;
+  const candidate = state.lastAudition?.candidate || {};
+  const label = (el.saveVoiceLabel?.value || voiceId).trim();
+  const f0Min = Number(el.saveVoiceF0Min?.value);
+  const f0Max = Number(el.saveVoiceF0Max?.value);
+  el.saveVoiceBtn.disabled = true;
+  try {
+    const res = await saveVoice({
+      voice_id: voiceId,
+      label,
+      f0_band: [f0Min, f0Max],
+      gender: candidate.gender || "",
+      pitch: candidate.pitch || "",
+      notes: el.saveVoiceNotes?.value || "",
+      select: false,
+    });
+    if (res?.voices) {
+      state.presets = { ...(state.presets || {}), voices: res.voices };
+      renderVoiceControls({ ...res.voices, selected: voiceId });
+    }
+    el.auditionStatus.textContent = `Đã lưu giọng "${label}" (${voiceId}) vào voices.yaml và hot-reload.`;
+  } catch (err) {
+    el.auditionStatus.textContent = `Lỗi lưu giọng: ${err.message}`;
+  } finally {
+    el.saveVoiceBtn.disabled = false;
+  }
+}
+
+async function handleSelectTake(takeIndex, mixPreset, musicPath) {
   if (!state.activeJobId || state.busy) return;
   const chosenPreset =
     mixPreset || state.activeJob?.mix_preset || el.mixPresetSelect.value || null;
@@ -848,6 +1661,7 @@ async function handleSelectTake(takeIndex, mixPreset) {
     const res = await selectTake(state.activeJobId, {
       take_index: takeIndex,
       mix_preset: chosenPreset,
+      music: musicPath || null,
     });
     if (res?.job) setActiveJob(res.job);
     await refreshRecentJobs();
@@ -859,19 +1673,72 @@ async function handleSelectTake(takeIndex, mixPreset) {
   }
 }
 
-async function handleRemix(mixPreset) {
+async function handleRemix(mixPreset, musicPath) {
   if (!state.activeJobId || state.busy) return;
   const chosenPreset = mixPreset || el.mixPresetSelect.value || null;
   if (mixPreset && el.mixPresetSelect.value !== mixPreset) {
     el.mixPresetSelect.value = mixPreset;
   }
-  const fallbackTake =
-    state.activeJob?.selected_take ?? state.activeJob?.takes?.[0]?.index ?? null;
-  if (fallbackTake === null || fallbackTake === undefined) {
-    showFormError("Job chưa có Take nào để remix.");
-    return;
+  showFormError("");
+  setBusy(true);
+  try {
+    const res = await remixJob(state.activeJobId, {
+      mix_preset: chosenPreset,
+      music: musicPath || null,
+    });
+    if (res?.job) setActiveJob(res.job);
+    await refreshRecentJobs();
+  } catch (err) {
+    if (err.job) setActiveJob(err.job);
+    showFormError(err.message);
+  } finally {
+    setBusy(false);
   }
-  await handleSelectTake(fallbackTake, chosenPreset);
+}
+
+async function handleRetryScore(forceAsr = false) {
+  if (!state.activeJobId || state.busy) return;
+  showFormError("");
+  setBusy(true);
+  try {
+    const res = await retryScore(state.activeJobId, {
+      force_asr: Boolean(forceAsr),
+    });
+    if (res?.job) setActiveJob(res.job);
+    await refreshRecentJobs();
+  } catch (err) {
+    if (err.job) setActiveJob(err.job);
+    showFormError(err.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleDeleteJob(jobId) {
+  if (!jobId) return;
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    if (!window.confirm(`Xoá vĩnh viễn Job ${jobId} (vẫn giữ cache TTS dùng chung)?`)) {
+      return;
+    }
+  }
+  showFormError("");
+  try {
+    await deleteJob(jobId);
+    if (state.activeJobId === jobId) {
+      stopSse();
+      state.activeJob = null;
+      state.activeJobId = null;
+      state.progress = createInitialProgress(3, true, null);
+      renderProgress();
+      renderFinalPanel(null);
+      renderCostPanel(null);
+      renderErrorsAndScoresPanel(null);
+      renderTakesSection();
+    }
+    await refreshRecentJobs();
+  } catch (err) {
+    showFormError(err.message);
+  }
 }
 
 async function handleAppendTakes(count = 1) {
@@ -900,6 +1767,7 @@ async function handleRetryIntro() {
     const res = await retryIntro(state.activeJobId, {
       text: text || null,
       mix_preset: el.mixPresetSelect.value || null,
+      music: state.activeJob?.music || el.musicSelect?.value || null,
     });
     if (res?.job) setActiveJob(res.job);
     await refreshRecentJobs();
@@ -911,8 +1779,121 @@ async function handleRetryIntro() {
   }
 }
 
+async function settle(promise) {
+  try {
+    return { value: await promise, error: null };
+  } catch (error) {
+    return { value: null, error };
+  }
+}
+
+function renderBootstrapErrors(failures) {
+  const box = el.bootstrapError;
+  if (!box) return;
+  if (!failures.length) {
+    box.classList.add("hidden");
+    box.replaceChildren();
+    return;
+  }
+  const detail = failures
+    .map((item) => `${item.label} (${item.error?.message || "lỗi không rõ"})`)
+    .join(" • ");
+  box.classList.remove("hidden");
+  box.replaceChildren();
+  const text = document.createElement("span");
+  text.textContent = `Không tải được ${detail}.`;
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "btn btn-secondary btn-xs alert-retry-btn";
+  retry.textContent = "Thử lại";
+  retry.addEventListener("click", () => {
+    loadBootstrapConfig();
+  });
+  box.append(text, retry);
+}
+
+async function loadBootstrapConfig() {
+  const [presetsRes, musicRes, respellRes] = await Promise.all([
+    settle(getPresets()),
+    settle(getMusicTracks()),
+    settle(getGlobalRespell()),
+  ]);
+
+  if (presetsRes.value) renderPresets(presetsRes.value);
+  if (musicRes.value) renderMusicControls(musicRes.value.tracks || []);
+  if (respellRes.value) {
+    state.globalRespell = respellRes.value.entries || {};
+    if (el.globalRespellInput) {
+      el.globalRespellInput.value = formatRespellLines(state.globalRespell);
+    }
+    renderMergedRespellChips();
+  }
+
+  const failures = [];
+  if (presetsRes.error) {
+    failures.push({ label: "presets (Giọng/Nhịp/Mix)", error: presetsRes.error });
+  }
+  if (musicRes.error) {
+    failures.push({ label: "kho nhạc nền", error: musicRes.error });
+  }
+  if (respellRes.error) {
+    failures.push({ label: "Respell Global", error: respellRes.error });
+  }
+  renderBootstrapErrors(failures);
+  renderTakesSection();
+}
+
 async function init() {
-  el.poemInput.addEventListener("input", updateLineCount);
+  el.poemInput.addEventListener("input", () => {
+    updateLineCount();
+    state.rhythmConfig = null;
+    state.emphasis = null;
+  });
+  el.poemInput.addEventListener("scroll", syncPoemGutter);
+  if (el.poemFontSwitcher) {
+    for (const btn of el.poemFontSwitcher.querySelectorAll("[data-poem-font]")) {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.poemFont || "sans";
+        el.poemInput.classList.remove("font-serif", "font-mono");
+        if (mode === "serif") el.poemInput.classList.add("font-serif");
+        if (mode === "mono") el.poemInput.classList.add("font-mono");
+        for (const b of el.poemFontSwitcher.querySelectorAll("[data-poem-font]")) {
+          const active = b === btn;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+      });
+    }
+  }
+  bindFinalTransport();
+  el.rhythmSelect.addEventListener("change", () => {
+    state.rhythmConfig = null;
+    state.emphasis = null;
+    el.rhythmSuggestStatus.textContent = "";
+  });
+  el.voiceSelect.addEventListener("change", syncVoiceSampleButton);
+  el.voiceSampleBtn?.addEventListener("click", handleVoiceSamplePlay);
+  el.loadVoiceCatalogBtn?.addEventListener("click", handleLoadVoiceCatalog);
+  el.auditionVoiceBtn?.addEventListener("click", handleAuditionVoice);
+  el.saveVoiceBtn?.addEventListener("click", handleSaveVoice);
+  el.musicSelect?.addEventListener("change", syncMusicActionButtons);
+  el.musicPreviewBtn?.addEventListener("click", handleMusicPreview);
+  el.musicUploadBtn?.addEventListener("click", () => el.musicUploadInput?.click());
+  el.musicUploadInput?.addEventListener("change", handleMusicUpload);
+  el.musicDeleteBtn?.addEventListener("click", handleMusicDelete);
+  el.applyGlobalRespell?.addEventListener("change", renderMergedRespellChips);
+  el.jobRespellInput?.addEventListener("input", renderMergedRespellChips);
+  el.saveGlobalRespellBtn?.addEventListener("click", handleSaveGlobalRespell);
+  el.recentSearchInput?.addEventListener("input", () => {
+    state.recentQuery = el.recentSearchInput.value;
+    renderRecentSection();
+  });
+  el.recentStateFilter?.addEventListener("change", () => {
+    state.recentStateFilter = el.recentStateFilter.value;
+    renderRecentSection();
+  });
+
+  el.suggestRhythmBtn.addEventListener("click", handleSuggestRhythm);
   el.suggestIntroBtn.addEventListener("click", handleSuggestIntro);
   el.previewBtn.addEventListener("click", handlePreview);
   el.renderForm.addEventListener("submit", handleRenderSubmit);
@@ -921,20 +1902,18 @@ async function init() {
   updateLineCount();
   renderProgress();
 
-  // Tải song song module #11 nếu đã có, fallback nhẹ nếu chưa có
-  const [takesMod, recentMod, health, presets] = await Promise.all([
+  // Tải song song các module UI, health, presets, nhạc nền & Respell Global
+  const [takesMod, recentMod, healthRes] = await Promise.all([
     import("./takes.js").catch(() => null),
     import("./recent.js").catch(() => null),
-    getHealth().catch(() => null),
-    getPresets().catch(() => null),
+    settle(getHealth()),
   ]);
 
   state.takesModule = takesMod;
   state.recentModule = recentMod;
 
-  renderHealth(health);
-  if (presets) renderPresets(presets);
-  renderTakesSection();
+  renderHealth(healthRes.value);
+  await loadBootstrapConfig();
   await refreshRecentJobs();
 }
 

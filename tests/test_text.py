@@ -145,5 +145,40 @@ def test_config_loads_text_defaults_and_pricing(tmp_path):
     config = Config.load(env_path=tmp_path / "missing.env")
     assert config.text_provider == "gemini"
     assert config.text_model == "gemini-3.5-flash-lite"
+    assert config.text_max_output_tokens == 65536
+    assert config.text_temperature is None
     assert config.text_pricing()["input_usd_per_1m"] == pytest.approx(0.30)
     assert config.text_pricing()["output_usd_per_1m"] == pytest.approx(2.50)
+
+
+async def test_build_text_provider_passes_model_max_tokens_and_temperature():
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "Một câu dẫn."}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+            },
+        )
+
+    config = Config(
+        gemini_api_key="test-key",
+        text_provider="gemini",
+        text_model="gemini-2.5-flash",
+        text_max_output_tokens=512,
+        text_temperature=0.3,
+    )
+    provider = build_text_provider(config)
+    provider.transport = httpx.MockTransport(handler)
+    result = await provider.complete("Gợi ý dẫn thơ")
+
+    assert "/models/gemini-2.5-flash:generateContent" in captured["url"]
+    assert captured["body"]["generationConfig"] == {
+        "maxOutputTokens": 512,
+        "temperature": 0.3,
+    }
+    assert result.text == "Một câu dẫn."

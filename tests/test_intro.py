@@ -30,8 +30,9 @@ POEM = "Trăm năm trong cõi người ta\nChữ tài chữ mệnh khéo là gh�
 def test_build_intro_prompt_contains_constraints_and_context():
     prompt = build_intro_prompt(POEM, title="Truyện Kiều", author="Nguyễn Du")
 
-    assert "35" in prompt
-    assert "1–3 câu" in prompt
+    assert "Bước 1 (Tư duy ngầm, không in ra)" in prompt
+    assert "30 – 50 chữ/tiếng" in prompt
+    assert "1 đến 3 câu" in prompt
     assert "tiểu sử" in prompt.lower()
     assert "sáo rỗng" in prompt.lower()
     assert "Truyện Kiều" in prompt
@@ -48,16 +49,16 @@ def test_normalize_intro_text_strips_wrapping_straight_quotes():
     assert normalize_intro_text('"Một câu duy nhất."') == "Một câu duy nhất."
 
 
-def test_validate_intro_accepts_35_words_and_3_sentences():
-    text = " ".join(["từ"] * 32) + " cuối. Hai. Ba."
+def test_validate_intro_accepts_max_words_and_3_sentences():
+    text = " ".join(["từ"] * 48) + " cuối. Hai. Ba."
     assert validate_intro(normalize_intro_text(text)) == normalize_intro_text(text)
 
 
 def test_validate_intro_rejects_too_many_words():
-    text = " ".join(["từ"] * 36) + "."
+    text = " ".join(["từ"] * 61) + "."
     with pytest.raises(IntroSuggestionError) as exc_info:
         validate_intro(text)
-    assert "35" in str(exc_info.value)
+    assert "60" in str(exc_info.value)
 
 
 def test_validate_intro_rejects_too_many_sentences():
@@ -88,7 +89,7 @@ async def test_suggest_intro_calls_only_text_provider_and_normalizes():
 
 async def test_suggest_intro_rejects_model_that_breaks_constraints():
     text_provider = FakeTextProvider(
-        text=" ".join(["từ"] * 40) + ".", cost_usd=0.0002
+        text=" ".join(["từ"] * 65) + ".", cost_usd=0.0002
     )
 
     with pytest.raises(IntroSuggestionError) as exc_info:
@@ -108,6 +109,24 @@ async def test_render_intro_uses_edited_text_and_same_voice_style():
 
     assert tts.calls == [("Nội dung người dùng đã sửa.", "vi-voice", "slow")]
     assert result.duration_s == pytest.approx(2.0)
+
+
+async def test_render_intro_normalizes_for_ear_and_rejects_bad_tags():
+    tts = FakeTTSProvider()
+    await render_intro(
+        tts,
+        "Dẫn thơ: – Năm 2026 [nhạc nhỏ] ngày 30/4...",
+        voice="vi-voice",
+        style="slow",
+    )
+    sent_text, _, _ = tts.calls[0]
+    assert "Dẫn thơ:" not in sent_text
+    assert "[nhạc nhỏ]" not in sent_text
+    assert "hai nghìn không trăm hai mươi sáu" in sent_text
+    assert "ba mươi tháng tư" in sent_text
+
+    with pytest.raises(ValueError, match="Markup tag"):
+        await render_intro(tts, "Câu dẫn <pause 2s>.", voice="vi-voice", style="slow")
 
 
 def test_silence_bytes_is_exactly_point_nine_seconds():
@@ -173,8 +192,11 @@ async def test_retry_intro_keeps_takes_rerenders_only_intro(tmp_path):
     tts = FakeTTSProvider(duration_s=1.5, cost_usd=0.002)
     retried = await retry_intro(job_dir, tts_provider=tts)
 
-    # Chỉ một lời gọi TTS cho intro, đúng text đã sửa, cùng Giọng/Style của Take.
-    assert tts.calls == [("Dẫn thơ người dùng đã sửa.", "fake-voice", "slow")]
+    # Chỉ một lời gọi TTS cho intro, đúng text đã sửa, cùng Giọng và Style tự sự suy dẫn từ Style bài thơ.
+    assert len(tts.calls) == 1
+    assert tts.calls[0][0] == "Dẫn thơ người dùng đã sửa."
+    assert tts.calls[0][1] == "fake-voice"
+    assert "narration" in tts.calls[0][2].lower()
     assert (job_dir / "take1.wav").read_bytes() == take_before
     assert (job_dir / "intro.wav").exists()
     pcm, rate, _, _ = wav_bytes_to_pcm((job_dir / "intro.wav").read_bytes())

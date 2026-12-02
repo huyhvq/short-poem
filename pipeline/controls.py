@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import shutil
 from pathlib import Path
 
 from .intro import IntroSuggestionError, retry_intro, suggest_intro
@@ -21,6 +22,14 @@ from .jobstore import (
 from .mix import mix_job
 from .preview import build_preview
 from .render import render_takes, take_manifest_entry, write_take_wav
+from .respell import validate_respell_entries
+from .rhythm import RhythmPreset
+from .rhythm_suggest import (
+    MARKUP_TAG_GUIDE,
+    format_markup_tags_payload,
+    parse_emphasis_payload,
+    suggest_rhythm,
+)
 from .score_job import score_job
 from .types import TextResult, attempt_cost_usd, make_attempt_entries
 
@@ -137,16 +146,35 @@ def preview_poem(
     title: str = "",
     author: str = "",
     rhythm=None,
+    rhythm_config: dict | None = None,
+    respell: dict[str, str] | None = None,
+    apply_global_respell: bool = True,
+    global_respell_path: Path | str | None = None,
+    speech_text: str | None = None,
+    emphasis: list[dict] | None = None,
     takes: int = 1,
     capabilities=None,
     price_info: dict | None = None,
 ) -> dict:
     """Preview **Văn bản đọc**/**Pause plan**/cost; không gọi provider."""
+    resolved_rhythm = (
+        RhythmPreset.from_dict(
+            str(rhythm_config.get("name") or rhythm or "custom"), rhythm_config
+        )
+        if rhythm_config is not None
+        else rhythm
+    )
+    respell_map = validate_respell_entries(respell)
     return build_preview(
         poem,
         title=title,
         author=author,
-        rhythm=rhythm,
+        rhythm=resolved_rhythm,
+        respell_map=respell_map,
+        apply_global_respell=apply_global_respell,
+        global_respell_path=global_respell_path,
+        speech_text_override=speech_text,
+        emphasis_spans=parse_emphasis_payload(emphasis),
         takes=takes,
         capabilities=capabilities,
         price_info=price_info,
@@ -160,6 +188,12 @@ def job_preview(
     title: str | None = None,
     author: str | None = None,
     rhythm=None,
+    rhythm_config: dict | None = None,
+    respell: dict[str, str] | None = None,
+    apply_global_respell: bool | None = None,
+    global_respell_path: Path | str | None = None,
+    speech_text: str | None = None,
+    emphasis: list[dict] | None = None,
     takes: int | None = None,
     capabilities=None,
     price_info: dict | None = None,
@@ -172,8 +206,33 @@ def job_preview(
         title = manifest.get("title") or ""
     if author is None:
         author = manifest.get("author") or ""
-    if rhythm is None:
-        rhythm = manifest.get("rhythm")
+    if rhythm_config is not None:
+        resolved_rhythm = RhythmPreset.from_dict(
+            str(rhythm_config.get("name") or rhythm or "custom"), rhythm_config
+        )
+    elif rhythm is None:
+        saved_cfg = manifest.get("rhythm_config")
+        resolved_rhythm = (
+            RhythmPreset.from_dict(
+                str(saved_cfg.get("name") or manifest.get("rhythm") or "custom"),
+                saved_cfg,
+            )
+            if isinstance(saved_cfg, dict)
+            else manifest.get("rhythm")
+        )
+    else:
+        resolved_rhythm = rhythm
+    emphasis_items = emphasis if emphasis is not None else manifest.get("emphasis")
+    respell_map = validate_respell_entries(
+        respell if respell is not None else manifest.get("respell")
+    )
+    use_global = (
+        manifest.get("apply_global_respell", True)
+        if apply_global_respell is None
+        else apply_global_respell
+    )
+    if speech_text is None and manifest.get("speech_text_edited"):
+        speech_text = manifest.get("speech_text")
     if takes is None:
         takes = (
             manifest.get("takes_requested")
@@ -184,11 +243,77 @@ def job_preview(
         poem_text,
         title=title,
         author=author,
-        rhythm=rhythm,
+        rhythm=resolved_rhythm,
+        respell_map=respell_map,
+        apply_global_respell=bool(use_global),
+        global_respell_path=global_respell_path,
+        speech_text_override=speech_text,
+        emphasis_spans=parse_emphasis_payload(emphasis_items),
         takes=takes,
         capabilities=capabilities,
         price_info=price_info,
     )
+
+
+async def suggest_rhythm_draft(
+    text_provider,
+    poem: str,
+    *,
+    title: str = "",
+    author: str = "",
+    rhythm_book=None,
+    respell: dict[str, str] | None = None,
+    apply_global_respell: bool = True,
+    global_respell_path: Path | str | None = None,
+    takes: int = 1,
+    capabilities=None,
+    price_info: dict | None = None,
+) -> dict:
+    """Gợi ý Preset nhịp + ngắt dòng tự nhiên qua text model (0đ TTS)."""
+    suggestion, result = await suggest_rhythm(
+        text_provider,
+        poem,
+        title=title,
+        author=author,
+        rhythm_book=rhythm_book,
+    )
+    billed = result.cost.usd if result.cost else 0.0
+    emphasis_payload = (
+        [
+            {
+                "line_index": span.line_index,
+                "syllable_positions": list(span.syllable_positions),
+            }
+            for span in suggestion.emphasis_spans
+        ]
+        if suggestion.emphasis_spans is not None
+        else None
+    )
+    preview = build_preview(
+        poem,
+        title=title,
+        author=author,
+        rhythm=suggestion.rhythm,
+        respell_map=validate_respell_entries(respell),
+        apply_global_respell=apply_global_respell,
+        global_respell_path=global_respell_path,
+        emphasis_spans=suggestion.emphasis_spans,
+        takes=takes,
+        capabilities=capabilities,
+        price_info=price_info,
+    )
+    return {
+        "preset": suggestion.preset_name,
+        "rhythm_config": suggestion.rhythm.to_dict(),
+        "markup_tags": format_markup_tags_payload(suggestion.rhythm),
+        "markup_guide": MARKUP_TAG_GUIDE,
+        "emphasis": emphasis_payload,
+        "style_hint": suggestion.style_hint,
+        "reason": suggestion.reason,
+        "preview": preview,
+        "cost_usd": billed,
+        "request_id": result.request_id,
+    }
 
 
 # ---------------------------------------------------------------- Dẫn thơ
@@ -286,6 +411,7 @@ async def append_takes(
     voice_entry: dict | None = None,
     thresholds: dict | None = None,
     run_nonce: str | None = None,
+    bypass_cache: bool = False,
 ) -> dict:
     """Render thêm đúng `count` Take vào Job hiện tại; không làm lại phần đã xong."""
     job_dir = Path(job_dir)
@@ -331,6 +457,7 @@ async def append_takes(
             model=model,
             cost_log=cost_log,
             start_index=start_index,
+            bypass_cache=bypass_cache,
         )
     except Exception:
         # Attempt fail vẫn phải nằm trong cost log (spec §Cost meter).
@@ -393,6 +520,7 @@ async def append_takes(
             asr_provider=asr_provider,
             voice_entry=voice_entry or {},
             thresholds=thresholds or {},
+            cache=cache,
         )
         updated = store.read()
         if (
@@ -426,6 +554,7 @@ async def select_take(
     *,
     take_index: int,
     preset: str | None = None,
+    music_manifest: str | None = None,
     music_path: Path | str | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> dict:
@@ -443,9 +572,11 @@ async def select_take(
         current["selected_take"] = take_index
         current["selected_mode"] = "override"
         current["selected_reason"] = f"người dùng chọn take {take_index + 1}"
-        # Preset đã remix phải sống sót để retry Dẫn thơ/append sau đó không quay về preset cũ.
+        # Preset/nhạc đã chọn phải sống sót để thao tác sau không quay về cấu hình cũ.
         if mix_preset is not None:
             current["mix_preset"] = mix_preset
+        if music_manifest is not None:
+            current["music"] = music_manifest
         for take in current.get("takes") or []:
             take["selected"] = int(take["index"]) == take_index
         return current
@@ -468,14 +599,61 @@ async def select_take(
     return store.read()
 
 
+async def remix_job(
+    job_dir: Path | str,
+    *,
+    preset: str | None = None,
+    music_manifest: str | None = None,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> dict:
+    """Remix **Final** với Preset mix / nhạc mới mà vẫn giữ nguyên `selected_mode` (0đ TTS)."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+    takes = manifest.get("takes") or []
+    if not takes:
+        raise ControlsError(f"Job {job_dir} chưa có Take nào để remix.")
+
+    mix_preset = preset or manifest.get("mix_preset")
+    selected_take = manifest.get("selected_take")
+    take_index = int(selected_take) if selected_take is not None else int(takes[0]["index"])
+
+    def remember(current: dict) -> dict:
+        if mix_preset is not None:
+            current["mix_preset"] = mix_preset
+        if music_manifest is not None:
+            current["music"] = music_manifest
+        return current
+
+    if mix_preset is not None or music_manifest is not None:
+        store.update(remember)
+
+    try:
+        await asyncio.to_thread(
+            mix_job,
+            job_dir,
+            preset=mix_preset,
+            music_path=music_path,
+            take_index=take_index,
+            ffmpeg=ffmpeg,
+        )
+    except Exception:
+        pass
+    return store.read()
+
+
 async def retry_intro_and_mix(
     job_dir: Path | str,
     *,
     tts_provider,
     text: str | None = None,
     preset: str | None = None,
+    music_manifest: str | None = None,
     music_path: Path | str | None = None,
     ffmpeg: str = "ffmpeg",
+    cache=None,
+    bypass_cache: bool = True,
 ) -> dict:
     """Retry Dẫn thơ (không render lại Take) rồi resume mix."""
     job_dir = Path(job_dir)
@@ -486,14 +664,23 @@ async def retry_intro_and_mix(
             f"Job {job_dir} chưa có Take nào; hãy render Bài thơ trước."
         )
     mix_preset = preset or manifest.get("mix_preset")
-    if preset is not None:
+    if preset is not None or music_manifest is not None:
         def remember_preset(current: dict) -> dict:
-            current["mix_preset"] = mix_preset
+            if preset is not None:
+                current["mix_preset"] = mix_preset
+            if music_manifest is not None:
+                current["music"] = music_manifest
             return current
 
         store.update(remember_preset)
 
-    await retry_intro(job_dir, tts_provider=tts_provider, text=text)
+    await retry_intro(
+        job_dir,
+        tts_provider=tts_provider,
+        text=text,
+        cache=cache,
+        bypass_cache=bypass_cache,
+    )
 
     updated = store.read()
     if updated.get("takes"):
@@ -509,3 +696,103 @@ async def retry_intro_and_mix(
             # Lỗi mix đã ghi vào stage mix; Dẫn thơ/Take vẫn được giữ.
             pass
     return store.read()
+
+
+async def retry_score_and_mix(
+    job_dir: Path | str,
+    *,
+    asr_provider,
+    voice_entry: dict | None = None,
+    thresholds: dict | None = None,
+    force_asr: bool = False,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+    cache=None,
+) -> dict:
+    """Chấm lại **Score** (tái sử dụng transcript sẵn có trừ khi `force_asr=True`) rồi đồng bộ **Final**."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+    if not manifest.get("takes"):
+        raise ControlsError(f"Job {job_dir} chưa có Take nào để chấm Score.")
+
+    prev_selected = manifest.get("selected_take")
+    was_override = manifest.get("selected_mode") == "override"
+    override_reason = manifest.get("selected_reason", "")
+    had_final = manifest.get("final") is not None
+
+    await score_job(
+        job_dir,
+        asr_provider=asr_provider,
+        voice_entry=voice_entry or {},
+        thresholds=thresholds or {},
+        force_asr=force_asr,
+        cache=cache,
+    )
+
+    updated = store.read()
+    if (
+        was_override
+        and prev_selected is not None
+        and any(
+            int(take["index"]) == int(prev_selected)
+            for take in updated.get("takes") or []
+        )
+    ):
+        def reapply(current: dict) -> dict:
+            current["selected_take"] = int(prev_selected)
+            current["selected_mode"] = "override"
+            current["selected_reason"] = override_reason
+            for take in current.get("takes") or []:
+                take["selected"] = int(take["index"]) == int(prev_selected)
+            return current
+
+        updated = store.update(reapply)
+
+    selected_take = updated.get("selected_take")
+    selected_entry = next(
+        (
+            take
+            for take in updated.get("takes") or []
+            if selected_take is not None and int(take["index"]) == int(selected_take)
+        ),
+        None,
+    )
+    selected_repaired = bool(
+        ((selected_entry or {}).get("score") or {})
+        .get("metrics", {})
+        .get("pause_repair")
+    )
+    intro_status = (updated.get("stages") or {}).get("intro", {}).get("status")
+    needs_mix = (not had_final) or (selected_take != prev_selected) or selected_repaired
+
+    # ADR-0005: Dẫn thơ đang failed thì giữ Job failed và không mix.
+    if selected_take is not None and intro_status != "failed" and needs_mix:
+        try:
+            await asyncio.to_thread(
+                mix_job,
+                job_dir,
+                preset=updated.get("mix_preset"),
+                music_path=music_path,
+                take_index=int(selected_take),
+                ffmpeg=ffmpeg,
+            )
+        except Exception:
+            pass
+    return store.read()
+
+
+def delete_job(job_dir: Path | str) -> str:
+    """Xoá hẳn thư mục **Job** cũ (chặn nếu đang chạy; giữ cache TTS dùng chung)."""
+    job_dir = Path(job_dir)
+    if not job_dir.is_dir():
+        raise FileNotFoundError(f"không có Job {job_dir.name!r}")
+    store = JobStore(job_dir)
+    try:
+        manifest = store.read()
+    except ManifestError:
+        manifest = None
+    if manifest is not None:
+        _ensure_idle(manifest, job_dir)
+    shutil.rmtree(job_dir)
+    return job_dir.name

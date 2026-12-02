@@ -150,7 +150,7 @@ def test_job_intro_suggest_rejects_running_job(make_client, tmp_path):
 
 
 def test_intro_suggest_rejects_too_long_draft_with_billed_cost(make_client):
-    long_text = " ".join(["từ"] * 40)
+    long_text = " ".join(["từ"] * 65)
     with make_client(text=FakeTextProvider(text=long_text)) as (client, _, _, _):
         response = client.post("/api/intro/suggest", json={"poem": POEM})
 
@@ -345,3 +345,92 @@ def test_retry_intro_after_failure_keeps_takes_then_mixes(make_client):
     assert updated["intro"]["audio"] == "intro.wav"
     assert updated["final"] is not None
     assert len(tts.calls) == 4  # 1 fail + 2 take + 1 retry intro
+
+
+def test_rhythm_suggest_preview_and_render_with_rhythm_config(make_client):
+    rhythm_json = json.dumps(
+        {
+            "preset": "tu_nhien",
+            "line_breaks": [[2], []],
+            "pause_seconds": {"ngat": 0.16, "nghi_dong": 0.32, "nghi_kho": 0.65},
+            "markup_tags": [{"line": 2, "position": 0, "tag": "<breath>"}],
+            "emphasis": [{"line": 2, "positions": [8]}],
+            "style_hint": "natural, restrained recitation",
+            "reason": "Đọc liền câu 2 cho tự nhiên.",
+        }
+    )
+    with make_client(text=FakeTextProvider(text=rhythm_json, cost_usd=0.0002)) as (
+        client,
+        tts,
+        _,
+        _,
+    ):
+        presets_resp = client.get("/api/presets")
+        assert presets_resp.status_code == 200
+        assert "markup_guide" in presets_resp.json()
+
+        suggest_resp = client.post(
+            "/api/rhythm/suggest",
+            json={"poem": POEM, "takes": 2},
+        )
+        assert suggest_resp.status_code == 200, suggest_resp.text
+        suggested = suggest_resp.json()
+        assert suggested["preset"] == "tu_nhien"
+        assert suggested["markup_tags"] == [{"line": 2, "position": 0, "tag": "<breath>"}]
+        assert suggested["reason"] == "Đọc liền câu 2 cho tự nhiên."
+        assert suggested["cost_usd"] == pytest.approx(0.0002)
+        assert "Trăm năm <short pause> trong cõi người ta" in suggested["preview"]["speech_text"]
+        assert "<breath> Chữ tài chữ mệnh khéo là ghét NHAU." in suggested["preview"]["speech_text"]
+
+        prev_resp = client.post(
+            "/api/preview",
+            json={
+                "poem": POEM,
+                "rhythm": suggested["preset"],
+                "rhythm_config": suggested["rhythm_config"],
+                "emphasis": suggested["emphasis"],
+                "takes": 2,
+            },
+        )
+        assert prev_resp.status_code == 200, prev_resp.text
+        assert prev_resp.json()["speech_text"] == suggested["preview"]["speech_text"]
+
+        job = _render(
+            client,
+            rhythm=suggested["preset"],
+            rhythm_config=suggested["rhythm_config"],
+            emphasis=suggested["emphasis"],
+            takes=1,
+        )
+        assert job["rhythm"] == "tu_nhien"
+        assert job["rhythm_config"]["line_caesura"] == {"0": [2], "1": []}
+        assert job["rhythm_config"]["line_tags"] == {"1": [{"position": 0, "tag": "<breath>"}]}
+        assert "<breath> Chữ tài chữ mệnh khéo là ghét NHAU." in job["speech_text"]
+        assert len(tts.calls) == 1
+
+
+def test_rhythm_suggest_invalid_output_returns_422_with_cost(make_client):
+    with make_client(text=FakeTextProvider(text="not json", cost_usd=0.0004)) as (
+        client,
+        _,
+        _,
+        _,
+    ):
+        resp = client.post("/api/rhythm/suggest", json={"poem": POEM})
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["cost_usd"] == pytest.approx(0.0004)
+
+
+def test_preview_rejects_invalid_angle_tags_and_oversized_poem_400(make_client):
+    with make_client() as (client, _, _, _):
+        bad_tag = client.post(
+            "/api/preview",
+            json={"poem": "Một dòng <pause 1s> dài"},
+        )
+        assert bad_tag.status_code == 400
+
+        too_long = client.post(
+            "/api/preview",
+            json={"poem": "\n".join(f"Dòng {i}" for i in range(1, 34))},
+        )
+        assert too_long.status_code == 400

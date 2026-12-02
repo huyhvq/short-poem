@@ -18,8 +18,11 @@ from ..jobstore import (
     stage_finished,
 )
 from ..mix import MixBook, mix_job
+from ..music import resolve_disk_music_path
 from ..render import run_job
-from ..rhythm import RhythmBook
+from ..respell import validate_respell_entries
+from ..rhythm import RhythmBook, RhythmPreset
+from ..rhythm_suggest import parse_emphasis_payload
 from ..score_job import score_job
 from .schemas import RenderRequest
 
@@ -39,6 +42,8 @@ class RenderWorker:
         rhythm_book: RhythmBook,
         thresholds: dict,
         music_path: str,
+        music_dir: Path | str | None = None,
+        respell_path: Path | str | None = None,
     ):
         self.config = config
         self.tts_provider = tts_provider
@@ -49,6 +54,8 @@ class RenderWorker:
         self.rhythm_book = rhythm_book
         self.thresholds = thresholds
         self.music_path = music_path
+        self.music_dir = Path(music_dir) if music_dir is not None else Path("music")
+        self.respell_path = Path(respell_path) if respell_path is not None else None
         self.is_fake = isinstance(tts_provider, FakeTTSProvider)
 
         self._queue: asyncio.Queue | None = None
@@ -118,8 +125,21 @@ class RenderWorker:
             style = request.style or self.config.tts_style
             provider_name, model = self._provider_identity()
             music = request.music or self.music_path
+            disk_music = resolve_disk_music_path(
+                music, music_dir=self.music_dir, fallback=self.music_path
+            )
             mix_preset = request.mix_preset or self.mix_book.selected
-            rhythm = request.rhythm or self.rhythm_book.selected
+            rhythm_name = request.rhythm or self.rhythm_book.selected
+            rhythm_arg = (
+                RhythmPreset.from_dict(
+                    str(request.rhythm_config.get("name") or rhythm_name),
+                    request.rhythm_config,
+                )
+                if request.rhythm_config is not None
+                else rhythm_name
+            )
+            emphasis_spans = parse_emphasis_payload(request.emphasis)
+            respell_map = validate_respell_entries(request.respell)
 
             await run_job(
                 request.poem,
@@ -136,10 +156,20 @@ class RenderWorker:
                 concurrency=self.config.tts_concurrency,
                 intro_enabled=bool(request.intro),
                 intro_text=request.intro_text,
-                rhythm=rhythm,
+                rhythm=rhythm_arg,
+                respell_map=respell_map,
+                apply_global_respell=bool(request.apply_global_respell),
+                global_respell_path=self.respell_path,
+                speech_text_override=request.speech_text,
+                emphasis_spans=emphasis_spans,
+                bypass_cache=bool(request.bypass_cache),
                 manifest_extra={
                     "takes_requested": takes,
-                    "rhythm": rhythm,
+                    "rhythm": rhythm_name,
+                    "rhythm_config": request.rhythm_config,
+                    "emphasis": request.emphasis,
+                    "respell": respell_map,
+                    "apply_global_respell": bool(request.apply_global_respell),
                     "mix_preset": mix_preset,
                     "music": music,
                     "voice": voice,
@@ -153,8 +183,9 @@ class RenderWorker:
                     await score_job(
                         job_dir,
                         asr_provider=self.asr_provider,
-                        voice_entry=self.config.voice_entry(),
+                        voice_entry=self.config.voice_entry(voice),
                         thresholds=self.thresholds,
+                        cache=TTSCache(self.cache_root),
                     )
                 except Exception:  # noqa: BLE001 - score_job đã ghi stage failed
                     pass
@@ -170,7 +201,7 @@ class RenderWorker:
                             mix_job,
                             job_dir,
                             preset=mix_preset,
-                            music_path=music,
+                            music_path=disk_music,
                         )
                     except Exception:  # noqa: BLE001 - mix_job đã ghi stage failed
                         pass

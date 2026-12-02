@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import asr  # noqa: F401  (đăng ký provider "gemini")
 from .audio import pcm_to_wav_bytes, wav_bytes_to_pcm, wav_duration_s
+from .cache import TTSCache
 from .config import REPO_ROOT, Config
 from .jobstore import (
     JobStore,
@@ -92,6 +93,7 @@ async def score_job(
     thresholds: dict,
     compute_lufs: bool = True,
     force_asr: bool = False,
+    cache: TTSCache | None = None,
 ):
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
@@ -113,6 +115,7 @@ async def score_job(
             thresholds=thresholds,
             compute_lufs=compute_lufs,
             force_asr=force_asr,
+            cache=cache,
             cost_log=cost_log,
         )
     except Exception as exc:
@@ -140,6 +143,7 @@ async def _score_job_impl(
     thresholds: dict,
     compute_lufs: bool,
     force_asr: bool,
+    cache: TTSCache | None,
     cost_log: list[CostLogEntry],
 ):
     speech_path = job_dir / "speech_text.txt"
@@ -310,6 +314,31 @@ async def _score_job_impl(
         )
         scores.append(score)
 
+        # ADR-0001: chỉ promote Take đạt chuẩn (không Hard-fail / không Unscored) vào TTSCache,
+        # lưu kèm PCM đã pause-repair + transcript ASR để tái sử dụng 0đ toàn phần.
+        if (
+            cache is not None
+            and transcript is not None
+            and not score.hard_fail
+            and not score.unscored
+        ):
+            tid = str(take.get("take_id") or "")
+            if tid:
+                cache_audio = AudioResult(
+                    audio=pcm,
+                    format="pcm",
+                    sample_rate=sample_rate,
+                    channels=channels,
+                    sampwidth=sampwidth,
+                    duration_s=duration,
+                    cost=Cost(
+                        usd=float(take.get("original_cost_usd", take.get("cost_usd", 0.0)) or 0.0),
+                        source=str(take.get("cost_source") or "estimated-from-usage"),
+                    ),
+                    request_id=str(take.get("request_id") or ""),
+                )
+                cache.put(tid, cache_audio, transcript=_transcript_payload(transcript))
+
         if transcript is not None:
             transcript_payload = {
                 **_transcript_payload(transcript),
@@ -444,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("job_dir")
     parser.add_argument("--fake-asr", action="store_true", help="dùng FakeASRProvider (không gọi mạng)")
     parser.add_argument("--force-asr", action="store_true", help="bỏ qua transcript đã lưu, gọi ASR lại")
+    parser.add_argument("--cache", default="cache", help="thư mục TTSCache để commit Take đạt chuẩn")
     args = parser.parse_args(argv)
 
     config = Config.load()
@@ -455,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.exit(f"Không tạo được ASR provider: {exc}. Set GEMINI_API_KEY trong .env hoặc biến môi trường.")
 
     thresholds = load_thresholds(REPO_ROOT / "presets" / "score.yaml")
+    cache = TTSCache(Path(args.cache)) if args.cache else None
     try:
         payload, scores = asyncio.run(
             score_job(
@@ -463,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
                 voice_entry=config.voice_entry(),
                 thresholds=thresholds,
                 force_asr=args.force_asr,
+                cache=cache,
             )
         )
     except RuntimeError as exc:

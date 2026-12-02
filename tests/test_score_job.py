@@ -394,3 +394,31 @@ async def test_score_job_fails_fast_when_asr_lacks_word_timestamps(tmp_path):
     assert manifest["stages"]["score"]["status"] == "failed"
     assert "word timestamps" in manifest["stages"]["score"]["error"]
     assert any(error["stage"] == "score" for error in manifest["errors"])
+
+
+async def test_score_job_does_not_cache_hard_fail_take(tmp_path):
+    from pipeline.cache import TTSCache
+
+    job = tmp_path / "job"
+    cache = TTSCache(tmp_path / "cache")
+    await run_job(
+        POEM,
+        provider=FakeTTSProvider(duration_s=1.0, cost_usd=0.001),
+        voice="fake-voice",
+        style="slow",
+        takes=1,
+        job_dir=job,
+        cache=cache,
+        provider_name="fake",
+        model="fake-model",
+    )
+    _, scores = await score_job(
+        job,
+        asr_provider=FakeASRProvider(transcript="hoàn toàn sai lệch"),
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+        cache=cache,
+    )
+    assert scores[0].hard_fail is True
+    assert list((tmp_path / "cache").glob("*.pcm")) == []

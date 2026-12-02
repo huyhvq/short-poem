@@ -98,14 +98,11 @@ class PauseEvent:
 
 @dataclass(frozen=True)
 class EmphasisSpan:
-    """Một span **Nhấn** tường minh (ADR-0007).
+    """Một span **Nhấn** tường minh (ADR-0012).
 
     Quy ước (giữ khớp `PauseEvent`):
     - `line_index`: 0-based, đếm các **Dòng** không rỗng (dòng trống ngăn **Khổ** không tính).
     - `syllable_positions`: 1-based, vị trí **Tiếng** trong **Dòng** (Tiếng đầu = 1).
-
-    Span thay thế mặc định "Tiếng cuối Dòng" trên đúng Dòng đó; các Dòng không có span
-    vẫn nhấn Tiếng cuối. Tuple rỗng nghĩa là bỏ Nhấn ở Dòng đó.
     """
 
     line_index: int
@@ -135,6 +132,7 @@ class NormalizeResult:
     required_capabilities: tuple[str, ...] = ("angle_tags", "caps_emphasis")
     original_text: str = ""
     emphasis_spans: tuple[EmphasisSpan, ...] = ()
+    segments: tuple[str, ...] = ()
 
 
 @dataclass
@@ -143,6 +141,7 @@ class TakeRecord:
     take_id: str
     result: AudioResult
     cached: bool = False
+    transcript: dict[str, Any] | None = None
 
 
 @dataclass

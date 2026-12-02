@@ -19,7 +19,12 @@ from typing import Any, Mapping
 import numpy as np
 import yaml
 
-from .audio import pcm_to_wav_bytes, wav_bytes_to_pcm, wav_duration_s
+from .audio import (
+    pcm_to_wav_bytes,
+    stitch_segments_pcm,
+    wav_bytes_to_pcm,
+    wav_duration_s,
+)
 from .config import REPO_ROOT, Config
 from .intro import INTRO_GAP_S, join_intro_and_poem
 from .jobstore import (
@@ -88,12 +93,12 @@ class DuckingSettings:
 
 @dataclass(frozen=True)
 class ReverbSettings:
-    """`aecho` (Phase 1; `afir` + IR là nâng cấp sau)."""
+    """Room impulse response tổng hợp cho `afir` (chỉ áp lên giọng)."""
 
-    in_gain: float
-    out_gain: float
-    delays_ms: tuple[float, ...]
-    decays: tuple[float, ...]
+    wet_db: float
+    rt60_s: float
+    predelay_ms: float
+    damping_hz: float
 
 
 @dataclass(frozen=True)
@@ -132,18 +137,19 @@ class MixPreset:
         reverb_raw = data.get("reverb")
         reverb = None
         if reverb_raw:
-            delays = tuple(float(d) for d in reverb_raw.get("delays_ms") or ())
-            decays = tuple(float(d) for d in reverb_raw.get("decays") or ())
-            if not delays or len(delays) != len(decays):
+            rt60_s = _number(reverb_raw, "rt60_s", where)
+            predelay_ms = _number(reverb_raw, "predelay_ms", where)
+            damping_hz = _number(reverb_raw, "damping_hz", where)
+            if rt60_s <= 0 or predelay_ms < 0 or damping_hz <= 0:
                 raise MixPresetError(
-                    f"Preset mix {where}: `reverb.delays_ms` và `decays` "
-                    "phải cùng độ dài và không rỗng"
+                    f"Preset mix {where}: `reverb.rt60_s` > 0, `predelay_ms` >= 0, "
+                    "`damping_hz` > 0"
                 )
             reverb = ReverbSettings(
-                in_gain=_number(reverb_raw, "in_gain", where),
-                out_gain=_number(reverb_raw, "out_gain", where),
-                delays_ms=delays,
-                decays=decays,
+                wet_db=_number(reverb_raw, "wet_db", where),
+                rt60_s=rt60_s,
+                predelay_ms=predelay_ms,
+                damping_hz=damping_hz,
             )
         return cls(
             name=name,
@@ -257,13 +263,55 @@ def _fade_start(duration_s: float, fade_s: float) -> float:
     return max(0.0, float(duration_s) - float(fade_s))
 
 
+def synthesize_room_ir(
+    reverb: ReverbSettings, export: ExportSettings, *, seed: int = 42
+) -> bytes:
+    """Sinh WAV room impulse response mượt (không comb-filter/slapback) cho `afir`."""
+    rate = export.sample_rate
+    channels = export.channels
+    _channel_layout(channels)
+    n = max(1, int(round(rate * max(0.2, reverb.rt60_s * 1.2))))
+    t = np.arange(n, dtype=np.float64) / rate
+    pre_s = reverb.predelay_ms * 0.001
+    pre_n = min(n, int(round(pre_s * rate)))
+
+    # -60 dB tại rt60_s: exp(-ln(1000) * t / rt60_s)
+    env = np.exp(-6.907755 * np.maximum(0.0, t - pre_s) / reverb.rt60_s)
+    fade_n = min(n - pre_n, int(round(0.015 * rate)))
+    ramp = np.zeros(n, dtype=np.float64)
+    if pre_n < n:
+        ramp[pre_n:] = 1.0
+        if fade_n > 0:
+            ramp[pre_n : pre_n + fade_n] = np.linspace(0.0, 1.0, fade_n)
+
+    alpha = 1.0 - float(np.exp(-2.0 * np.pi * reverb.damping_hz / rate))
+    rng = np.random.default_rng(seed)
+    ir = np.zeros((n, channels), dtype=np.float64)
+    for ch in range(channels):
+        noise = rng.standard_normal(n)
+        filtered = np.empty(n, dtype=np.float64)
+        acc = 0.0
+        for idx in range(n):
+            acc += alpha * (noise[idx] - acc)
+            filtered[idx] = acc
+        shaped = filtered * env * ramp
+        peak = float(np.max(np.abs(shaped)))
+        if peak > 0:
+            ir[:, ch] = (shaped / peak) * 0.9
+
+    pcm = np.clip(ir * 32767.0, -32767.0, 32767.0).astype(np.int16).tobytes()
+    return pcm_to_wav_bytes(pcm, rate, channels, 2)
+
+
 def build_filter_complex(
     preset: MixPreset, *, voice_duration_s: float, has_music: bool
 ) -> str:
-    """Dựng `-filter_complex` đúng graph spec §Mix.
+    """Dựng `-filter_complex` cho Final mix.
 
-    highpass → loudnorm tạm → music volume/fade → sidechaincompress
-    → amix normalize=0 → reverb → master loudnorm → limiter → fade out.
+    highpass voice → voice loudnorm → resample về export rate → asplit
+    → room reverb (`afir`, chỉ trên voice) → music volume/fade
+    → sidechaincompress (music là main, voice là sidechain) → amix normalize=0
+    → master loudnorm → limiter → fade out.
     """
     if voice_duration_s <= 0:
         raise ValueError("voice_duration_s phải > 0")
@@ -276,13 +324,38 @@ def build_filter_complex(
     dur = _num(voice_duration_s)
     rate = preset.export.sample_rate
     layout = _channel_layout(preset.export.channels)
-    chain: list[str] = [
-        (
-            f"[0:a]aresample={rate},aformat=channel_layouts={layout},"
-            f"highpass=f={_num(preset.highpass_hz)},"
-            f"{_loudnorm(preset.voice_loudnorm)}[voice]"
+    has_reverb = preset.reverb is not None
+
+    # loudnorm nâng sample rate nội bộ lên 192 kHz; resample về `rate` ngay sau
+    # đó để sidechain/afir/amix chạy đồng bộ ở `rate` và đúng layout.
+    voice_prep = (
+        f"[0:a]aresample={rate},aformat=channel_layouts={layout},"
+        f"highpass=f={_num(preset.highpass_hz)},"
+        f"{_loudnorm(preset.voice_loudnorm)},"
+        f"aresample={rate},aformat=channel_layouts={layout}"
+    )
+
+    chain: list[str] = []
+    voice_outputs: list[str] = []
+    if has_music:
+        voice_outputs.append("[v_sc]")
+    if has_reverb:
+        voice_outputs.extend(["[v_dry]", "[v_wet_in]"])
+    else:
+        voice_outputs.append("[voice]")
+
+    if len(voice_outputs) == 1:
+        chain.append(f"{voice_prep}{voice_outputs[0]}")
+    else:
+        chain.append(f"{voice_prep},asplit={len(voice_outputs)}{''.join(voice_outputs)}")
+
+    if has_reverb:
+        reverb = preset.reverb
+        ir_idx = 2 if has_music else 1
+        chain.append(
+            f"[v_wet_in][{ir_idx}:a]afir=irnorm=2,volume={_num(reverb.wet_db)}dB[v_wet]"
         )
-    ]
+        chain.append("[v_dry][v_wet]amix=inputs=2:duration=first:normalize=0[voice]")
 
     current = "voice"
     if has_music:
@@ -292,7 +365,7 @@ def build_filter_complex(
                 f"[1:a]aresample={rate},aformat=channel_layouts={layout},"
                 f"volume={_num(preset.music_db)}dB,"
                 f"afade=t=in:st=0:d={_num(preset.music_fade_in_s)},"
-                f"apad,atrim=0:{dur},"
+                f"apad,atrim=0:{dur},asetpts=N/SR/TB,"
                 f"afade=t=out:st={_num(music_fade_start)}"
                 f":d={_num(preset.music_fade_out_s)}[music]"
             )
@@ -300,7 +373,7 @@ def build_filter_complex(
         duck = preset.ducking
         chain.append(
             (
-                f"[music][voice]sidechaincompress="
+                f"[music][v_sc]sidechaincompress="
                 f"threshold={_num(duck.threshold)}"
                 f":ratio={_num(duck.ratio)}"
                 f":attack={_num(duck.attack_ms)}"
@@ -315,19 +388,9 @@ def build_filter_complex(
         )
         current = "mixed"
 
-    if preset.reverb is not None:
-        reverb = preset.reverb
-        delays = "|".join(_num(d) for d in reverb.delays_ms)
-        decays = "|".join(_num(d) for d in reverb.decays)
-        chain.append(
-            (
-                f"[{current}]aecho={_num(reverb.in_gain)}:{_num(reverb.out_gain)}"
-                f":{delays}:{decays}[wet]"
-            )
-        )
-        current = "wet"
-
-    chain.append(f"[{current}]{_loudnorm(preset.master)}[master]")
+    chain.append(
+        f"[{current}]{_loudnorm(preset.master)},aresample={rate},aformat=channel_layouts={layout}[master]"
+    )
 
     limit = 10 ** (preset.limiter_ceiling_db / 20.0)
     chain.append(f"[master]alimiter=limit={limit:.6f}:level=false[limited]")
@@ -396,14 +459,23 @@ def _load_voice(
                 f"({intro_rate} Hz/{intro_channels}ch vs {rate} Hz/{channels}ch); "
                 "hãy render lại Dẫn thơ trước khi mix."
             )
-        pcm = join_intro_and_poem(
-            intro_pcm,
-            pcm,
-            INTRO_GAP_S,
-            sample_rate=rate,
-            channels=channels,
-            sampwidth=sampwidth,
-        )
+        if channels == 1 and sampwidth == 2:
+            pcm = stitch_segments_pcm(
+                [intro_pcm, pcm],
+                [INTRO_GAP_S],
+                sample_rate=rate,
+                trim_silence=True,
+                match_levels=True,
+            )
+        else:
+            pcm = join_intro_and_poem(
+                intro_pcm,
+                pcm,
+                INTRO_GAP_S,
+                sample_rate=rate,
+                channels=channels,
+                sampwidth=sampwidth,
+            )
     elif intro.get("enabled"):
         raise MixError(
             "Dẫn thơ đang bật nhưng chưa có intro.wav; chạy `pipeline.intro retry` "
@@ -492,6 +564,7 @@ def _render_final(
     wav_path = job_dir / "final.wav"
     mp3_path = job_dir / "final.mp3"
     tmp_voice = _temp_path(job_dir, ".wav")
+    tmp_ir = _temp_path(job_dir, ".wav") if preset.reverb is not None else None
     tmp_wav = _temp_path(job_dir, ".wav")
     tmp_mp3 = _temp_path(job_dir, ".mp3")
     try:
@@ -508,6 +581,9 @@ def _render_final(
             args = ["-i", str(tmp_voice)]
             if music is not None:
                 args += ["-i", str(music)]
+            if tmp_ir is not None and preset.reverb is not None:
+                tmp_ir.write_bytes(synthesize_room_ir(preset.reverb, export))
+                args += ["-i", str(tmp_ir)]
             args += [
                 "-filter_complex",
                 graph,
@@ -536,8 +612,9 @@ def _render_final(
         os.replace(tmp_wav, wav_path)
         os.replace(tmp_mp3, mp3_path)
     finally:
-        for path in (tmp_voice, tmp_wav, tmp_mp3):
-            path.unlink(missing_ok=True)
+        for path in (tmp_voice, tmp_ir, tmp_wav, tmp_mp3):
+            if path is not None:
+                path.unlink(missing_ok=True)
 
     return {
         "wav": wav_path.name,

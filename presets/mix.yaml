@@ -25,10 +25,10 @@ presets:
       attack_ms: 20.0
       release_ms: 300.0
     reverb:
-      in_gain: 0.8
-      out_gain: 0.9
-      delays_ms: [38, 57]
-      decays: [0.35, 0.22]
+      wet_db: -29.0
+      rt60_s: 0.45
+      predelay_ms: 15.0
+      damping_hz: 3000.0
     master:
       integrated_lufs: -14.0
       true_peak_db: -1.0
@@ -53,10 +53,10 @@ presets:
       attack_ms: 30.0
       release_ms: 350.0
     reverb:
-      in_gain: 0.75
-      out_gain: 0.85
-      delays_ms: [52, 81]
-      decays: [0.30, 0.20]
+      wet_db: -31.0
+      rt60_s: 0.35
+      predelay_ms: 12.0
+      damping_hz: 2400.0
     master:
       integrated_lufs: -14.0
       true_peak_db: -1.0
@@ -81,10 +81,10 @@ presets:
       attack_ms: 25.0
       release_ms: 450.0
     reverb:
-      in_gain: 0.7
-      out_gain: 0.95
-      delays_ms: [70, 110, 150]
-      decays: [0.28, 0.20, 0.14]
+      wet_db: -28.0
+      rt60_s: 0.65
+      predelay_ms: 20.0
+      damping_hz: 2600.0
     master:
       integrated_lufs: -14.0
       true_peak_db: -1.0

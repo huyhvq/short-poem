@@ -46,6 +46,8 @@ class Config:
     asr_model: str = "gemini-3.5-transcribe"
     text_provider: str = "gemini"
     text_model: str = "gemini-3.5-flash-lite"
+    text_max_output_tokens: int = 65536
+    text_temperature: float | None = None
     takes_default: int = 3
     takes_max: int = 5
     music_path: str = "music/default.m4a"
@@ -63,17 +65,39 @@ class Config:
         merged = {**load_env_file(env_path), **os.environ}
         providers = load_providers(providers_path)
         voices = load_providers(REPO_ROOT / "presets" / "voices.yaml")
+        gemini_cfg = providers.get("gemini") or {}
+        tts_cfg = gemini_cfg.get("tts") or {}
+        asr_cfg = gemini_cfg.get("asr") or {}
+        text_cfg = gemini_cfg.get("text") or {}
+        raw_temp = merged.get("TEXT_TEMPERATURE", "")
+        if raw_temp != "":
+            text_temperature: float | None = float(raw_temp)
+        elif text_cfg.get("temperature") is not None:
+            text_temperature = float(text_cfg["temperature"])
+        else:
+            text_temperature = None
+        raw_max_tokens = merged.get("TEXT_MAX_OUTPUT_TOKENS", "")
+        text_max_output_tokens = int(
+            raw_max_tokens
+            if raw_max_tokens != ""
+            else text_cfg.get("max_output_tokens", 65536)
+        )
         return cls(
             gemini_api_key=merged.get("GEMINI_API_KEY", ""),
             tts_provider=merged.get("TTS_PROVIDER", "gemini"),
-            tts_model=merged.get("TTS_MODEL", "gemini-3.8-flash-tts"),
+            tts_model=merged.get("TTS_MODEL")
+            or str(tts_cfg.get("model") or "gemini-3.8-flash-tts"),
             tts_voice=merged.get("TTS_VOICE", ""),
-            tts_style=merged.get("TTS_STYLE", DEFAULT_STYLE),
+            tts_style=merged.get("TTS_STYLE") or DEFAULT_STYLE,
             tts_concurrency=int(merged.get("TTS_CONCURRENCY", "2")),
             asr_provider=merged.get("ASR_PROVIDER", "gemini"),
-            asr_model=merged.get("ASR_MODEL", "gemini-3.5-transcribe"),
+            asr_model=merged.get("ASR_MODEL")
+            or str(asr_cfg.get("model") or "gemini-3.5-transcribe"),
             text_provider=merged.get("TEXT_PROVIDER", "gemini"),
-            text_model=merged.get("TEXT_MODEL", "gemini-3.5-flash-lite"),
+            text_model=merged.get("TEXT_MODEL")
+            or str(text_cfg.get("model") or "gemini-3.5-flash-lite"),
+            text_max_output_tokens=text_max_output_tokens,
+            text_temperature=text_temperature,
             takes_default=int(merged.get("TAKES_DEFAULT", "3")),
             takes_max=int(merged.get("TAKES_MAX", "5")),
             music_path=merged.get("MUSIC_PATH", "music/default.m4a"),
@@ -94,8 +118,10 @@ class Config:
         return pricing or self.gemini_pricing("tts")
 
     def text_pricing(self) -> dict:
-        """Pricing của text model đang chọn trong `providers.yaml`."""
-        return self.gemini("text").get("pricing", {})
+        """Pricing của text model đang chọn (ưu tiên map theo model, fallback `gemini.text`)."""
+        text_cfg = self.gemini("text")
+        per_model = (text_cfg.get("models") or {}).get(self.text_model) or {}
+        return per_model.get("pricing") or text_cfg.get("pricing", {})
 
     def gemini_base_url(self) -> str:
         return self.providers.get("gemini", {}).get(
@@ -106,8 +132,9 @@ class Config:
         """Giọng đã chốt: ưu tiên TTS_VOICE trong env, sau đó `selected` trong voices.yaml."""
         return self.tts_voice or self.voices.get("selected") or ""
 
-    def voice_entry(self) -> dict:
-        vid = self.voice_id()
+    def voice_entry(self, voice_id: str | None = None) -> dict:
+        """Tra cứu metadata + `f0_band` theo `voice_id` (mặc định là giọng selected)."""
+        vid = voice_id if voice_id is not None else self.voice_id()
         for entry in self.voices.get("voices", []):
             if entry.get("voice_id") == vid:
                 return entry

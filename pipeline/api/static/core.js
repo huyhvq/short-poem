@@ -4,7 +4,7 @@
  */
 
 export const DEFAULT_STYLE =
-  "slow, deep, solemn recitation, deliberate pacing, long pauses between lines";
+  "calm, warm poetic recitation, unhurried natural pacing, gentle restrained emotion";
 
 export const STAGE_META = Object.freeze([
   { key: "normalize", label: "Chuẩn hoá" },
@@ -31,6 +31,131 @@ export function countPoemLines(poem) {
   return String(poem)
     .split(/\r?\n/)
     .filter((line) => line.trim().length > 0).length;
+}
+
+/**
+ * Parse text lines `SOURCE = TARGET` (bỏ dòng trống và `#` comment) thành map Respell.
+ */
+export function parseRespellLines(text) {
+  const entries = {};
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i].trim();
+    if (!raw || raw.startsWith("#")) continue;
+    const eqIdx = raw.indexOf("=");
+    if (eqIdx === -1) {
+      return {
+        ok: false,
+        entries: {},
+        error: `Dòng ${i + 1} Respell thiếu dấu "=" (${raw}). Dùng dạng: từ_gốc = đọc_thành`,
+      };
+    }
+    const source = raw.slice(0, eqIdx).trim().replace(/\s+/g, " ");
+    const target = raw.slice(eqIdx + 1).trim().replace(/\s+/g, " ");
+    if (!source || !target) {
+      return {
+        ok: false,
+        entries: {},
+        error: `Dòng ${i + 1} Respell không được rỗng từ gốc hoặc từ thay thế.`,
+      };
+    }
+    for (const key of Object.keys(entries)) {
+      if (key.toLowerCase() === source.toLowerCase()) {
+        delete entries[key];
+      }
+    }
+    entries[source] = target;
+  }
+  return { ok: true, entries, error: null };
+}
+
+export function formatRespellLines(entries) {
+  if (!entries || typeof entries !== "object") return "";
+  return Object.entries(entries)
+    .filter(([k, v]) => String(k).trim() && String(v).trim())
+    .map(([k, v]) => `${k} = ${v}`)
+    .join("\n");
+}
+
+/**
+ * Hợp nhất Respell Global + Theo bài (giống backend `merge_respell_maps`), kèm nguồn từng dòng.
+ */
+export function mergeRespellEntries(globalEntries, jobEntries, applyGlobal = true) {
+  const byFold = new Map();
+  if (applyGlobal && globalEntries && typeof globalEntries === "object") {
+    for (const [src, tgt] of Object.entries(globalEntries)) {
+      const source = String(src || "").trim();
+      const target = String(tgt || "").trim();
+      if (!source || !target) continue;
+      byFold.set(source.toLowerCase(), {
+        source,
+        target,
+        origin: "global",
+      });
+    }
+  }
+  if (jobEntries && typeof jobEntries === "object") {
+    for (const [src, tgt] of Object.entries(jobEntries)) {
+      const source = String(src || "").trim();
+      const target = String(tgt || "").trim();
+      if (!source || !target) continue;
+      const fold = source.toLowerCase();
+      const hadGlobal = byFold.has(fold);
+      if (target.toLowerCase() === fold) {
+        byFold.set(fold, {
+          source,
+          target,
+          origin: hadGlobal ? "disabled" : "job",
+        });
+      } else {
+        byFold.set(fold, {
+          source,
+          target,
+          origin: hadGlobal ? "overridden" : "job",
+        });
+      }
+    }
+  }
+  const merged = {};
+  const items = [];
+  for (const item of byFold.values()) {
+    items.push(item);
+    if (item.origin !== "disabled" && item.target.toLowerCase() !== item.source.toLowerCase()) {
+      merged[item.source] = item.target;
+    }
+  }
+  return { merged, items };
+}
+
+export function filterRecentJobs(jobs, { query = "", state = "" } = {}) {
+  const list = Array.isArray(jobs) ? jobs : [];
+  const q = String(query || "").trim().toLowerCase();
+  const st = String(state || "").trim().toLowerCase();
+  return list.filter((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (st && String(entry.state || "").toLowerCase() !== st) return false;
+    if (!q) return true;
+    const haystack = [
+      entry.job_id,
+      entry.title,
+      entry.author,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export function needsScoreRetry(job) {
+  if (!job || typeof job !== "object") return false;
+  const takes = Array.isArray(job.takes) ? job.takes : [];
+  if (takes.length === 0) return false;
+  const scoreStatus = job.stages?.score?.status;
+  if (scoreStatus === "failed" || scoreStatus === "pending") return true;
+  return takes.some(
+    (take) => take?.asr_status === "unscored" || take?.score?.unscored,
+  );
 }
 
 /**
@@ -61,6 +186,14 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
     };
   }
 
+  const hasRespell =
+    form?.respell &&
+    typeof form.respell === "object" &&
+    Object.keys(form.respell).length > 0;
+  const speechEdited = Boolean(form?.speechTextEdited);
+  const editedText =
+    typeof form?.speechText === "string" ? form.speechText.trim() : "";
+
   const payload = {
     poem,
     title: typeof form?.title === "string" ? form.title.trim() : "",
@@ -71,10 +204,17 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
         ? form.style.trim()
         : null,
     rhythm: form?.rhythm ? String(form.rhythm) : null,
+    rhythm_config: form?.rhythmConfig || null,
+    respell: hasRespell ? { ...form.respell } : null,
+    apply_global_respell: form?.applyGlobalRespell !== false,
+    speech_text: speechEdited && editedText ? editedText : null,
+    emphasis: Array.isArray(form?.emphasis) ? form.emphasis : null,
     mix_preset: form?.mix_preset ? String(form.mix_preset) : null,
+    music: form?.music ? String(form.music) : null,
     takes: takesNum,
     intro: introEnabled && introTrimmed.length > 0,
     intro_text: introEnabled && introTrimmed.length > 0 ? introTrimmed : null,
+    bypass_cache: Boolean(form?.bypassCache),
   };
 
   return { ok: true, payload };

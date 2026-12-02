@@ -8,22 +8,34 @@ from __future__ import annotations
 import secrets
 import shutil
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..config import Config
+from ..config import REPO_ROOT, Config
+from ..constants import sanitize_style_prompt
 from ..jobstore import JobStore, ManifestError
 from ..mix import load_mix_book
+from ..music import MusicPathError, normalize_music_choice
+from ..normalize import validate_poem_limits
 from ..recent import load_recent
 from ..render import build_provider
-from ..rhythm import load_rhythm_book
+from ..respell import DEFAULT_RESPELL_PATH, validate_respell_entries
+from ..rhythm import RhythmPreset, load_rhythm_book
+from ..rhythm_suggest import MARKUP_TAG_GUIDE, parse_emphasis_payload
 from ..score import load_thresholds
 from ..score_job import build_asr_provider
+from ..spell import validate_angle_tags
 from ..text import build_text_provider
+from ..voices import (
+    DEFAULT_AUDITION_DIR,
+    DEFAULT_VOICES_PATH,
+    decorate_voices_payload,
+    load_voices_data,
+)
 from .controls_routes import router as controls_router
 from .events import event_stream
 from .paths import resolve_job_file
@@ -80,9 +92,18 @@ def create_app(
     mix_book=None,
     thresholds: dict | None = None,
     music_path: str | Path | None = None,
+    music_dir: str | Path | None = None,
+    audition_dir: str | Path | None = None,
+    voices_path: str | Path | None = None,
+    respell_path: str | Path | None = None,
+    voice_catalog_fetcher=None,
     start_worker: bool = True,
 ) -> FastAPI:
     config = config or Config.load()
+    voices_path_p = Path(voices_path) if voices_path is not None else DEFAULT_VOICES_PATH
+    if voices_path is not None:
+        config = replace(config, voices=load_voices_data(voices_path_p))
+
     tts_provider, asr_provider, text_provider = _build_missing_providers(
         config, tts_provider, asr_provider, text_provider
     )
@@ -92,6 +113,9 @@ def create_app(
     jobs_root = Path(jobs_root)
     cache_root = Path(cache_root)
     music = str(music_path if music_path is not None else config.music_path)
+    music_dir_p = Path(music_dir) if music_dir is not None else (REPO_ROOT / "music")
+    audition_dir_p = Path(audition_dir) if audition_dir is not None else DEFAULT_AUDITION_DIR
+    respell_path_p = Path(respell_path) if respell_path is not None else DEFAULT_RESPELL_PATH
 
     worker = RenderWorker(
         config=config,
@@ -103,6 +127,8 @@ def create_app(
         rhythm_book=rhythm_book,
         thresholds=thresholds,
         music_path=music,
+        music_dir=music_dir_p,
+        respell_path=respell_path_p,
     )
 
     @asynccontextmanager
@@ -127,6 +153,11 @@ def create_app(
     app.state.rhythm_book = rhythm_book
     app.state.thresholds = thresholds
     app.state.music_path = music
+    app.state.music_dir = music_dir_p
+    app.state.audition_dir = audition_dir_p
+    app.state.voices_path = voices_path_p
+    app.state.respell_path = respell_path_p
+    app.state.voice_catalog_fetcher = voice_catalog_fetcher
     app.state.worker = worker
 
     def _job_store(job_id: str) -> JobStore:
@@ -136,6 +167,15 @@ def create_app(
     async def render(body: RenderRequest):
         if not body.poem or not body.poem.strip():
             raise HTTPException(status_code=400, detail="poem không được rỗng")
+        try:
+            validate_poem_limits(body.poem)
+            validate_angle_tags(body.poem)
+            if body.speech_text:
+                validate_angle_tags(body.speech_text)
+            if body.intro and body.intro_text:
+                validate_angle_tags(body.intro_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         takes = worker.resolve_takes(body)
         if takes < 1 or takes > config.takes_max:
             raise HTTPException(
@@ -148,12 +188,35 @@ def create_app(
                 detail=f"không có Preset nhịp {body.rhythm!r} "
                 f"(đã có: {sorted(rhythm_book.presets)})",
             )
+        if body.rhythm_config is not None:
+            try:
+                RhythmPreset.from_dict(
+                    str(body.rhythm_config.get("name") or body.rhythm or "custom"),
+                    body.rhythm_config,
+                )
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"rhythm_config không hợp lệ: {exc}") from exc
+        if body.emphasis is not None:
+            try:
+                parse_emphasis_payload(body.emphasis)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"emphasis không hợp lệ: {exc}") from exc
         if body.mix_preset is not None and body.mix_preset not in mix_book.presets:
             raise HTTPException(
                 status_code=400,
                 detail=f"không có Preset mix {body.mix_preset!r} "
                 f"(đã có: {sorted(mix_book.presets)})",
             )
+        try:
+            respell_map = validate_respell_entries(body.respell)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"respell không hợp lệ: {exc}") from exc
+        try:
+            job_music, _disk_music = normalize_music_choice(
+                body.music, music_dir=music_dir_p, default_music=music
+            )
+        except (MusicPathError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=f"nhạc nền không hợp lệ: {exc}") from exc
 
         job_id = f"job-{secrets.token_hex(4)}"
         while (jobs_root / job_id).exists():
@@ -161,9 +224,12 @@ def create_app(
         job_dir = jobs_root / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
 
+        active_config = app.state.config
         voice = worker.resolve_voice(body)
-        style = body.style or config.tts_style
-        job_music = body.music or music
+        style, _style_warnings = sanitize_style_prompt(
+            body.style or active_config.tts_style,
+            fallback=active_config.tts_style,
+        )
         mix_preset = body.mix_preset or mix_book.selected
         rhythm = body.rhythm or rhythm_book.selected
 
@@ -176,6 +242,11 @@ def create_app(
             style=style,
             takes_requested=takes,
             rhythm=rhythm,
+            rhythm_config=body.rhythm_config,
+            respell=respell_map,
+            apply_global_respell=bool(body.apply_global_respell),
+            speech_text_edited=bool(body.speech_text and body.speech_text.strip()),
+            emphasis=body.emphasis,
             mix_preset=mix_preset,
             music=job_music,
             intro={
@@ -189,7 +260,8 @@ def create_app(
             state="queued",
         )
         store.write_text("poem.txt", body.poem)
-        await worker.submit(job_id, body)
+        queued_body = body.model_copy(update={"music": job_music, "respell": respell_map})
+        await worker.submit(job_id, queued_body)
 
         return JSONResponse(
             status_code=202,
@@ -228,14 +300,23 @@ def create_app(
         )
 
     @app.get("/api/jobs")
-    async def list_jobs(limit: int = Query(20, ge=0)):
-        entries = load_recent(jobs_root, limit=limit)
+    async def list_jobs(
+        limit: int = Query(20, ge=0),
+        q: str = Query(""),
+        state: str = Query(""),
+    ):
+        entries = load_recent(jobs_root, limit=limit, query=q, state=state)
         jobs = []
         for entry in entries:
             item = {
                 "job_id": entry.job_id,
                 "state": entry.state,
                 "title": entry.title,
+                "author": entry.author,
+                "voice": entry.voice,
+                "mix_preset": entry.mix_preset,
+                "music": entry.music,
+                "selected_mode": entry.selected_mode,
                 "cost_usd": entry.cost_usd,
                 "created_at": entry.created_at,
                 "url": f"/api/jobs/{entry.job_id}",
@@ -247,6 +328,7 @@ def create_app(
 
     @app.get("/api/presets")
     async def get_presets():
+        active_config = app.state.config
         rhythm_presets = []
         for preset in rhythm_book.presets.values():
             rhythm_presets.append(
@@ -273,14 +355,16 @@ def create_app(
                 "selected": rhythm_book.selected,
                 "presets": rhythm_presets,
             },
+            "markup_guide": MARKUP_TAG_GUIDE,
             "mix": {"selected": mix_book.selected, "presets": mix_presets},
-            "voices": {
-                "selected": config.voice_id(),
-                "voices": list(config.voices.get("voices") or []),
-            },
+            "voices": decorate_voices_payload(
+                active_config.voices,
+                selected_voice=active_config.voice_id(),
+                audition_dir=audition_dir_p,
+            ),
             "takes": {
-                "default": config.takes_default,
-                "max": config.takes_max,
+                "default": active_config.takes_default,
+                "max": active_config.takes_max,
             },
             "capabilities": {
                 "tts": asdict(tts_provider.capabilities),

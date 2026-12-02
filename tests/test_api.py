@@ -247,6 +247,10 @@ def test_jobs_list_and_unknown_job(tmp_path):
         {"poem": "Một dòng", "takes": 6},
         {"poem": "Một dòng", "rhythm": "khong_co"},
         {"poem": "Một dòng", "mix_preset": "khong_co"},
+        {"poem": "\n".join(f"Dòng số {i}" for i in range(1, 34))},
+        {"poem": "Một dòng <pause 1s> dài"},
+        {"poem": "Một dòng hai", "speech_text": "Một dòng <whisper> hai"},
+        {"poem": "Một dòng hai", "intro": True, "intro_text": "Dẫn <unknown tag> thơ"},
     ],
 )
 def test_invalid_render_requests_are_400(tmp_path, payload):
@@ -262,7 +266,7 @@ def test_presets_and_health_shape(tmp_path):
         assert presets.status_code == 200
         data = presets.json()
 
-        assert data["rhythm"]["selected"] == "chuan"
+        assert data["rhythm"]["selected"] == "tu_nhien"
         rhythm_names = {item["name"] for item in data["rhythm"]["presets"]}
         assert {"chuan", "ngat_dai"} <= rhythm_names
         chuan = next(

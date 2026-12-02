@@ -7,7 +7,7 @@
 # thất ngôn 7 -> (2,4); tự do không Ngắt; 0.15 / 0.35 / 0.7 giây.
 #
 # Với tự do, khóa "*" áp cho mọi Dòng; vị trí >= số Tiếng của Dòng bị bỏ qua.
-selected: chuan
+selected: tu_nhien
 
 presets:
   chuan:
@@ -23,6 +23,20 @@ presets:
       ngat: 0.15
       nghi_dong: 0.35
       nghi_kho: 0.7
+
+  tu_nhien:
+    label: "Tự nhiên — ít ngắt, tránh ngâm sến"
+    caesura:
+      luc_bat:
+        "6": [2]
+        "8": [4]
+      that_ngon:
+        "7": [4]
+      tu_do: {}
+    pause_seconds:
+      ngat: 0.15
+      nghi_dong: 0.30
+      nghi_kho: 0.65
 
   ngat_dai:
     label: "Ngắt dài — nhiều nhịp hơn, nghỉ lâu hơn"

@@ -93,16 +93,21 @@ def test_build_filter_complex_follows_spec_order_and_uses_preset_params():
 
     graph = build_filter_complex(preset, voice_duration_s=10.0, has_music=True)
 
+    assert "asplit=3[v_sc][v_dry][v_wet_in]" in graph
+    assert "aecho" not in graph
     assert graph.index("highpass") < graph.index("loudnorm")
+    assert graph.index("loudnorm") < graph.index("asplit=3")
+    assert graph.index("asplit=3") < graph.index("afir=irnorm=2")
+    assert "volume=-29dB" in graph
+    assert graph.index("afir=irnorm=2") < graph.index("volume=-22dB")
     assert graph.index("volume=-22dB") < graph.index("sidechaincompress")
-    assert graph.index("sidechaincompress") < graph.index("amix=inputs=2")
-    assert graph.index("amix=inputs=2") < graph.index("aecho")
-    assert graph.index("aecho") < graph.rindex("loudnorm")
+    assert "[music][v_sc]sidechaincompress" in graph
+    assert graph.index("sidechaincompress") < graph.index("[ducked][voice]amix=inputs=2")
+    assert graph.index("[ducked][voice]amix=inputs=2") < graph.rindex("loudnorm")
     assert graph.rindex("loudnorm") < graph.index("alimiter")
     assert graph.index("alimiter") < graph.rindex("afade=")
     assert "normalize=0" in graph
     assert "threshold=0.05" in graph
-    assert "38|57" in graph
     assert "limit=0.891251" in graph
     assert "atrim=0:10" in graph
     assert "afade=t=out:st=7.5:d=2.5" in graph
@@ -139,7 +144,9 @@ def test_dry_preset_graph_skips_music_sidechain_and_reverb():
     assert "volume=" not in graph
     assert "sidechaincompress" not in graph
     assert "amix" not in graph
+    assert "asplit" not in graph
     assert "aecho" not in graph
+    assert "afir" not in graph
     assert "highpass" in graph
     assert "alimiter" in graph
     assert graph.endswith("[final]")
@@ -331,6 +338,26 @@ def test_final_joins_intro_with_point_nine_second_gap(tmp_path):
 
 
 @requires_ffmpeg
+def test_final_trims_gemini_trailing_silence_between_intro_and_poem(tmp_path):
+    # Giả lập intro có 0.6s silence đuôi sẵn từ Gemini và poem có 0.2s silence đầu:
+    # ghép Final phải cắt khoảng lặng thừa để tổng dài gần 1.0 + 0.9 + 1.0 = 2.9s (thay vì 3.7s).
+    sr = 24000
+    intro_pcm = _tone(1.0, freq=330.0, sample_rate=sr) + b"\x00" * (int(0.6 * sr) * 2)
+    poem_pcm = b"\x00" * (int(0.2 * sr) * 2) + _tone(1.0, freq=220.0, sample_rate=sr)
+    job_dir = _job_with_pcm(tmp_path, poem_pcm, 1.2)
+    _write_wav(job_dir / "intro.wav", intro_pcm)
+    JobStore(job_dir).update(
+        lambda manifest: manifest | {
+            "intro": manifest["intro"]
+            | {"enabled": True, "text": "Dẫn thơ.", "audio": "intro.wav"}
+        }
+    )
+
+    manifest = mix_job(job_dir, preset="san_khau_kho")
+    assert manifest["final"]["duration_s"] == pytest.approx(2.96, abs=0.15)
+
+
+@requires_ffmpeg
 async def test_remix_reads_files_and_never_calls_tts(tmp_path):
     from pipeline.fakes import FakeTTSProvider
     from pipeline.render import run_job
@@ -471,5 +498,72 @@ def test_cli_mix_dry_preset(tmp_path, capsys):
     assert "preset=san_khau_kho" in out
     assert "final_wav=final.wav" in out
     assert "final_mp3=final.mp3" in out
+    assert (job_dir / "final.wav").exists()
+    assert (job_dir / "final.mp3").exists()
+
+
+@requires_ffmpeg
+def test_mix_voice_highpass_and_loudnorm_reach_final_when_music_present(tmp_path):
+    # Mix voice có cả rumble 35 Hz (dưới highpass 85 Hz) và tone 440 Hz.
+    # Nếu thiếu asplit, amix lấy thẳng [0:a] và 35 Hz không bị cắt.
+    voice_low = np.frombuffer(_tone(4.0, freq=35.0, amp=0.3), dtype=np.int16)
+    voice_mid = np.frombuffer(_tone(4.0, freq=440.0, amp=0.3), dtype=np.int16)
+    combined = np.clip(
+        voice_low.astype(np.int32) + voice_mid.astype(np.int32), -32767, 32767
+    ).astype(np.int16)
+    job_dir = _job_with_pcm(tmp_path, combined.tobytes(), 4.0)
+    music = tmp_path / "silence_music.wav"
+    _write_wav(music, b"\x00" * (4 * 24000 * 2))
+
+    mix_job(job_dir, preset="san_khau", music_path=music)
+
+    samples, rate = _mono_samples(job_dir / "final.wav")
+    low_amp = _tone_amplitude(samples, rate, 35.0, 0.5, 3.0)
+    mid_amp = _tone_amplitude(samples, rate, 440.0, 0.5, 3.0)
+    assert mid_amp > 0.05
+    # highpass mặc định của ffmpeg là 2nd-order (-12 dB/oct): 35 Hz < 85 Hz suy giảm ~15 dB.
+    assert low_amp < mid_amp * 0.25
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("preset_name", ["san_khau", "tho_am", "thien_tram"])
+def test_mix_reverb_has_no_slapback_echo_spikes_and_is_stereo(tmp_path, preset_name):
+    # 1.0s tone + 0.5s pause + 1.0s tone: tránh loudnorm kéo nền im lặng dài quá mức,
+    # đồng thời kiểm tra trong khoảng nghỉ không có slapback echo bật lại lớn.
+    sr = 24000
+    tone_a = _tone(1.0, freq=300.0, amp=0.5, sample_rate=sr)
+    gap = b"\x00" * (int(0.5 * sr) * 2)
+    tone_b = _tone(1.0, freq=300.0, amp=0.5, sample_rate=sr)
+    job_dir = _job_with_pcm(tmp_path, tone_a + gap + tone_b, 2.5)
+    music = tmp_path / "silence_music.wav"
+    _write_wav(music, b"\x00" * (int(2.5 * sr) * 2))
+
+    mix_job(job_dir, preset=preset_name, music_path=music)
+
+    pcm, out_rate, channels, _ = wav_bytes_to_pcm((job_dir / "final.wav").read_bytes())
+    assert channels == 2
+    stereo = np.frombuffer(pcm, dtype=np.int16).astype(float).reshape(-1, 2) / 32767.0
+    # Room IR stereo làm L/R hơi khác nhau (không còn comb mono y hệt).
+    assert np.max(np.abs(stereo[:, 0] - stereo[:, 1])) > 1e-4
+
+    mono = stereo.mean(axis=1)
+    tone_rms = _rms(mono[int(0.2 * out_rate) : int(0.9 * out_rate)])
+    # Kiểm tra các cửa sổ 30..200 ms ngay sau khi tone_a kết thúc ở 1.00s.
+    for start_ms in (1030, 1060, 1100, 1150):
+        win = mono[int(start_ms * 0.001 * out_rate) : int((start_ms + 25) * 0.001 * out_rate)]
+        assert _rms(win) < tone_rms * 0.12
+
+
+@requires_ffmpeg
+def test_mix_reverb_without_music_uses_ir_input(tmp_path):
+    from dataclasses import replace
+
+    job_dir = _job_with_take(tmp_path, duration_s=4.0)
+    preset = replace(load_mix_preset("san_khau"), music_db=None)
+
+    manifest = mix_job(job_dir, preset=preset)
+
+    assert manifest["stages"]["mix"]["status"] == "done"
+    assert manifest["final"]["music"] is None
     assert (job_dir / "final.wav").exists()
     assert (job_dir / "final.mp3").exists()

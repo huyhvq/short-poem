@@ -63,7 +63,13 @@ def test_normalize_for_cer_strips_diacritics_and_punctuation():
 
 
 def test_cer_zero_after_normalize():
-    assert character_error_rate("Trăm năm", "tram nam") == 0.0
+    assert character_error_rate("Trăm Năm", "tram nam") == 0.0
+
+
+def test_cer_folds_vietnamese_homophone_spelling_variants():
+    # Q11: i/y, ch/tr, s/x, d/gi (ví dụ ASR chép "chiền chiện" thành "triền triện")
+    assert character_error_rate("chim chiền chiện", "chim triền triện") == 0.0
+    assert character_error_rate("kỳ diệu xa xôi dòng sông", "kì giệu sa sôi giòng xông") == 0.0
 
 
 def test_cer_detects_swallowed_word():
@@ -434,4 +440,81 @@ def test_new_threshold_keys_read_from_preset():
     )
     assert s_custom.breakdown["clean"] < s_default.breakdown["clean"]
     assert thresholds["pause"]["gate_ratio"] == pytest.approx(0.8)
+
+
+def _words_with_gaps(gaps_s: list[float]) -> list[dict]:
+    words = []
+    t = 0.0
+    for i, gap in enumerate(gaps_s):
+        words.append({"text": f"w{i}", "start": t, "end": t + 0.1})
+        t += 0.1 + gap
+    words.append({"text": f"w{len(gaps_s)}", "start": t, "end": t + 0.1})
+    return words
+
+
+def test_pause_repair_runs_when_gate_ok_but_missing_reaches_hard_fail():
+    # 12 boundary, 10 đạt (83.3% >= 80%) và 2 thiếu (>= missing_hard_fail=2) -> vẫn phải repair.
+    gaps = [0.25] * 10 + [0.02, 0.02]
+    words = _words_with_gaps(gaps)
+    plan = [PauseEvent("ngat", 0, i + 1, 0.15) for i in range(12)]
+    pcm = _pcm(_tone(seconds=4.5))
+
+    repaired, repairs, shifted = repair_take_pauses(
+        pcm,
+        SR,
+        plan=plan,
+        words=words,
+        syllable_counts=[13],
+        thresholds=load_thresholds(),
+    )
+
+    assert len(repairs) == 2
+    assert all(r["verified"] for r in repairs)
+    assert len(repaired) > len(pcm)
+    result = pause_structure(plan, [], words=shifted, syllable_counts=[13])
+    assert result["missing"] == 0
+
+
+def test_pause_repair_skips_when_gate_ok_and_missing_below_hard_fail():
+    # 6 boundary, 5 đạt (83.3% >= 80%) và chỉ thiếu 1 (< missing_hard_fail=2) -> giữ nguyên.
+    gaps = [0.25] * 5 + [0.05]
+    words = _words_with_gaps(gaps)
+    plan = [PauseEvent("ngat", 0, i + 1, 0.15) for i in range(6)]
+    pcm = _pcm(_tone(seconds=2.5))
+
+    repaired, repairs, shifted = repair_take_pauses(
+        pcm,
+        SR,
+        plan=plan,
+        words=words,
+        syllable_counts=[7],
+        thresholds=load_thresholds(),
+    )
+
+    assert repairs == []
+    assert repaired == pcm
+    assert shifted == words
+
+
+def test_pause_repair_avoids_hard_step_click_on_continuous_tone():
+    # Chèn silence ngay tại đỉnh sóng sin liên tục (0.40113s): cắt thô sẽ tạo bước nhảy ~0.5,
+    # cần find_safe_splice_sample + micro-fade làm mượt xuống < 0.15.
+    pcm = _tone(freq=220.0, seconds=0.8, amp=0.5).tobytes()
+    words = [
+        {"text": "a", "start": 0.0, "end": 0.40113},
+        {"text": "b", "start": 0.41113, "end": 0.8},
+    ]
+    plan = [PauseEvent("nghi_dong", 0, 1, 0.35)]
+    repaired, repairs, _ = repair_take_pauses(
+        pcm,
+        SR,
+        plan=plan,
+        words=words,
+        syllable_counts=[1],
+        thresholds=load_thresholds(),
+    )
+    assert repairs
+    samples = np.frombuffer(repaired, dtype=np.int16).astype(np.float64) / 32768.0
+    max_diff = float(np.max(np.abs(np.diff(samples))))
+    assert max_diff < 0.15
 

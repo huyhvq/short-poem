@@ -17,7 +17,7 @@ import httpx
 
 from .audio import pcm_to_wav_bytes, wav_duration_s
 from .provider import ASRProvider, register_asr
-from .retry import ProviderHTTPError, post_with_retry
+from .retry import ProviderHTTPError, SharedAsyncClientMixin, post_with_retry
 from .types import ASRCapabilities, Cost, TranscriptResult
 from .usage import has_usage_tokens, usage_tokens
 
@@ -94,7 +94,7 @@ def _attach_attempt_costs(attempts, pricing: dict) -> None:
             attempt.cost = estimate_asr_cost(attempt.usage, 0.0, pricing)
 
 
-class GeminiASRProvider(ASRProvider):
+class GeminiASRProvider(SharedAsyncClientMixin, ASRProvider):
     def __init__(
         self,
         api_key: str,
@@ -155,14 +155,14 @@ class GeminiASRProvider(ASRProvider):
         }
         url = f"{self.base_url}/v1beta/interactions"
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-            try:
-                resp, attempts = await post_with_retry(
-                    client, url, payload, headers, sleep_fn=self.sleep_fn
-                )
-            except ProviderHTTPError as exc:
-                _attach_attempt_costs(exc.attempts, self.pricing)
-                raise
+        client = self._get_client(timeout=self.timeout, transport=self.transport)
+        try:
+            resp, attempts = await post_with_retry(
+                client, url, payload, headers, sleep_fn=self.sleep_fn
+            )
+        except ProviderHTTPError as exc:
+            _attach_attempt_costs(exc.attempts, self.pricing)
+            raise
 
         data = resp.json()
         duration = wav_duration_s(audio, sample_rate, channels, sampwidth)

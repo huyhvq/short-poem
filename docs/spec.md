@@ -108,7 +108,7 @@ Mọi truy cập model đi qua adapter `TTSProvider`, `ASRProvider`, `TextProvid
 
 - **Dẫn thơ** mặc định bật; có checkbox tắt.
 - Không tự sinh im lặng: người dùng bấm "Gợi ý"; text model trả draft vào textarea; render dùng đúng nội dung textarea.
-- Prompt: ≤35 từ, 1–3 câu, chỉ dùng title/author/**Bài thơ**, không bịa tiểu sử, không sáo rỗng.
+- Prompt: khoảng 30–50 chữ/tiếng (trần validate 60 từ), 1–3 câu, thoát ý tự nhiên theo title/author/**Bài thơ**, không bịa tiểu sử, không sáo rỗng.
 - **Dẫn thơ** là một lời gọi TTS riêng, cùng **Giọng** và **Style** với bài thơ; ghép với bài thơ bằng 0,9 giây im lặng.
 - **Dẫn thơ** lỗi → **Job** `failed`, nhưng các **Take** đã sinh vẫn được giữ; UI cho retry intro rồi resume mix.
 - Nếu **Dẫn thơ** tắt, job không cần intro call và không có điều kiện fail intro.
@@ -136,7 +136,7 @@ Mọi truy cập model đi qua adapter `TTSProvider`, `ASRProvider`, `TextProvid
 - ASR lỗi → **Take** **Unscored**, không fail **Job**.
 - **Auto-pick** = **Score** cao nhất trong các take không **Hard-fail**; người dùng override 1 click. Nếu mọi take đều **Hard-fail**, chọn take điểm cao nhất làm **best-effort** kèm lý do (`selected_mode: best_effort`).
 - Score breakdown và lý do trừ điểm hiện trong UI và manifest.
-- Word timestamps của ASR dùng cho pause repair khi gate <80% boundary đạt ngưỡng (0,22 giây cho Nghỉ dòng/Nghỉ khổ, 0,15 giây cho Ngắt); repair chèn silence vào PCM, dịch word timestamps, cập nhật duration rồi mới tính lại pause gate/Hard-fail; không gọi lại TTS.
+- Word timestamps của ASR dùng cho pause repair khi gate <80% boundary đạt ngưỡng hoặc số pause thiếu đạt ngưỡng Hard-fail (>=2) (0,22 giây cho Nghỉ dòng/Nghỉ khổ, 0,15 giây cho Ngắt); repair chèn silence vào PCM, dịch word timestamps, cập nhật duration rồi mới tính lại pause gate/Hard-fail; không gọi lại TTS.
 
 ### Mix
 
@@ -144,9 +144,9 @@ Mọi truy cập model đi qua adapter `TTSProvider`, `ASRProvider`, `TextProvid
 - Nếu **Preset mix** cần nhạc (`music_db != null`) mà file không tồn tại → fail **Job** với đường dẫn mong đợi; không fallback im lặng.
 - **Preset mix** `san_khau_kho` có `music_db: null` → không cần file nhạc.
 - `MUSIC_PATH` được kiểm tra lúc render; `/api/health` báo `music_ready` để UI hiện banner sớm.
-- Graph ffmpeg: highpass voice → loudnorm tạm → music volume/fade → sidechaincompress (music là main, voice là sidechain) → amix normalize=0 → reverb → master loudnorm → limiter → fade out.
+- Graph ffmpeg: highpass voice → loudnorm tạm → resample + `asplit` → room reverb (`afir`, chỉ trên voice) → music volume/fade → sidechaincompress (music là main, voice là sidechain) → amix normalize=0 → master loudnorm → limiter → fade out.
 - Master target −14 LUFS / −1 dBTP; các preset có thể có offset nhỏ nhưng không phá target.
-- Reverb bằng `aecho` ở Phase 1; `afir` + IR là nâng cấp sau.
+- Reverb dùng `afir` + room impulse response tổng hợp (stereo, có damping tần số cao) thay cho `aecho` để tránh slapback echo và biến dạng comb-filter trên giọng đọc.
 - Export WAV 48 kHz stereo + MP3 320 kbps; giữ bản khô `san_khau_kho` để dựng video sau.
 - Không bundle nhạc; repo chỉ có README hướng dẫn thay file.
 

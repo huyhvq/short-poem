@@ -1,13 +1,25 @@
-# Phase 1 — đúng một Giọng cho cả Dẫn thơ và Bài thơ (ADR-0004).
-# Chốt bằng audition 2026-11-29. Nghe lại: audition/vi-vn-csagent-2.wav
+# Phase 2 — danh mục Giọng cho Bài thơ & Dẫn thơ kèm f0_band (ADR-0011).
 selected: vi-vn-csagent-2
-
 voices:
-  - provider: gemini
-    model: gemini-3.8-flash-tts
-    voice_id: vi-vn-csagent-2
-    label: "Call Center Agent 2 — nữ, trầm"
-    gender: female
-    pitch: low
-    f0_band: [158, 198]   # median đo được 177.8 Hz, ±20 Hz
-    notes: "region VN, accent Vietnamese; 'resonant and witty'; 53t Social Worker; audition 2026-11-29"
+- provider: gemini
+  model: gemini-3.8-flash-tts
+  voice_id: vi-vn-csagent-2
+  label: Call Center Agent 2 — nữ, trầm
+  gender: female
+  pitch: low
+  f0_band:
+  - 145
+  - 220
+  notes: region VN, accent Vietnamese; 'resonant and witty'; 53t Social Worker; audition
+    2026-11-29
+- provider: gemini
+  model: gemini-3.8-flash-tts
+  voice_id: vi-vn-advisor-4
+  label: Authoritative Advisor 4
+  f0_band:
+  - 194
+  - 269
+  gender: female
+  pitch: low
+  notes: 39-year-old Lawyer from Vietnam. Speaks Vietnamese. Currently in a bookstore.
+    Voice is warm and engaging.

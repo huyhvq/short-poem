@@ -7,216 +7,567 @@
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
+    <a class="skip-link" href="#col-input">Bỏ qua tới nội dung chính</a>
+
     <header class="topbar">
       <div class="brand">
-        <h1>short-poem</h1>
-        <span class="subtitle">Console đọc thơ chậm, trầm, ngắt nhịp &amp; mix sân khấu</span>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <path d="M4 10v4" />
+            <path d="M8 6v12" />
+            <path d="M12 3v18" />
+            <path d="M16 7v10" />
+            <path d="M20 10v4" />
+          </svg>
+        </div>
+        <div class="brand-title-row">
+          <h1>short-poem</h1>
+          <span class="studio-tag">TTS Console</span>
+          <span class="subtitle">Console đọc thơ chậm, trầm, ngắt nhịp &amp; mix sân khấu</span>
+        </div>
       </div>
       <div id="health-banner" class="health-banner" role="status" aria-live="polite">
         Đang kiểm tra hệ thống…
       </div>
     </header>
 
-    <main class="console-grid">
-      <!-- CỘT TRÁI: Form nhập Bài thơ + Preview 0đ -->
-      <section class="column" id="col-input" aria-label="Nhập Bài thơ và Preview">
-        <div class="panel">
-          <div class="panel-head">
-            <h2>Bài thơ &amp; Cấu hình Job</h2>
-            <span id="poem-line-count" class="badge">0 Dòng</span>
-          </div>
-
-          <form id="render-form" class="stack" novalidate>
-            <label class="field">
-              <span class="field-label">Bài thơ (4–8 Dòng)</span>
-              <textarea
-                id="poem-input"
-                name="poem"
-                rows="6"
-                placeholder="Trăm năm trong cõi người ta&#10;Chữ tài chữ mệnh khéo là ghét nhau&#10;Trải qua một cuộc bể dâu&#10;Những điều trông thấy mà đau đớn lòng"
-                required
-              ></textarea>
-            </label>
-
-            <div class="row-2">
-              <label class="field">
-                <span class="field-label">Tên bài (title)</span>
-                <input id="title-input" name="title" type="text" placeholder="VD: Truyện Kiều" />
-              </label>
-              <label class="field">
-                <span class="field-label">Tác giả (author)</span>
-                <input id="author-input" name="author" type="text" placeholder="VD: Nguyễn Du" />
-              </label>
+    <main class="console-workbench">
+      <div class="console-grid">
+        <!-- CỘT TRÁI (34%): Script & Voice Config + Preview 0đ + Sticky Footer -->
+        <section class="column pane-left" id="col-input" aria-label="Nhập Bài thơ và Preview">
+          <form id="render-form" class="composer-form" novalidate>
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+                <h2>Bài thơ &amp; Cấu hình Job</h2>
+              </div>
+              <span id="poem-line-count" class="badge mono-num">0 Dòng</span>
             </div>
 
-            <div class="row-2">
-              <label class="field">
-                <span class="field-label">Giọng</span>
-                <select id="voice-select" name="voice"></select>
-              </label>
-              <label class="field">
-                <span class="field-label">Số Take (1–5)</span>
-                <input id="takes-input" name="takes" type="number" min="1" max="5" step="1" value="3" />
-              </label>
-            </div>
+            <div class="pane-scroll">
+              <div id="bootstrap-error" class="alert alert-error hidden" role="alert"></div>
+              <div class="form-section">
+                <div class="editor-toolbar">
+                  <label class="field-label" for="poem-input">Bài thơ (4–8 Dòng)</label>
+                  <div id="poem-font-switcher" class="font-switcher" role="group" aria-label="Kiểu chữ trình soạn thơ">
+                    <button type="button" class="font-switch-btn is-active" data-poem-font="sans" aria-pressed="true">Sans</button>
+                    <button type="button" class="font-switch-btn" data-poem-font="serif" aria-pressed="false">Serif</button>
+                    <button type="button" class="font-switch-btn" data-poem-font="mono" aria-pressed="false">Mono</button>
+                  </div>
+                </div>
+                <div class="script-editor-frame">
+                  <div id="poem-gutter" class="script-gutter mono-num" aria-hidden="true">01</div>
+                  <textarea
+                    id="poem-input"
+                    name="poem"
+                    class="poem-textarea"
+                    rows="6"
+                    placeholder="Trăm năm trong cõi người ta&#10;Chữ tài chữ mệnh khéo là ghét nhau&#10;Trải qua một cuộc bể dâu&#10;Những điều trông thấy mà đau đớn lòng"
+                    required
+                  ></textarea>
+                </div>
 
-            <label class="field">
-              <span class="field-label">Style</span>
-              <input
-                id="style-input"
-                name="style"
-                type="text"
-                value="slow, deep, solemn recitation, deliberate pacing, long pauses between lines"
-              />
-            </label>
+                <div class="row-2">
+                  <label class="field">
+                    <span class="field-label">Tên bài (title)</span>
+                    <input id="title-input" name="title" type="text" placeholder="VD: Truyện Kiều" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Tác giả (author)</span>
+                    <input id="author-input" name="author" type="text" placeholder="VD: Nguyễn Du" />
+                  </label>
+                </div>
+              </div>
 
-            <div class="row-2">
-              <label class="field">
-                <span class="field-label">Preset nhịp</span>
-                <select id="rhythm-select" name="rhythm"></select>
-              </label>
-              <label class="field">
-                <span class="field-label">Preset mix</span>
-                <select id="mix-preset-select" name="mix_preset"></select>
-              </label>
-            </div>
+              <div class="form-section">
+                <div class="row-voice">
+                  <div class="field">
+                    <div class="intro-head">
+                      <label class="field-label" for="voice-select">Giọng</label>
+                      <button type="button" id="voice-sample-btn" class="btn btn-ghost btn-xs" disabled>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                        </svg>
+                        <span>Nghe thử</span>
+                      </button>
+                    </div>
+                    <select id="voice-select" name="voice"></select>
+                  </div>
+                  <label class="field">
+                    <span class="field-label">Số Take (1–5)</span>
+                    <input id="takes-input" name="takes" class="mono-num" type="number" min="1" max="5" step="1" value="3" />
+                  </label>
+                </div>
+                <audio id="voice-sample-player" class="audio-player hidden" controls preload="none"></audio>
 
-            <div class="intro-box">
-              <div class="intro-head">
-                <label class="checkbox-label">
-                  <input id="intro-enabled" name="intro_enabled" type="checkbox" checked />
-                  <span>Dẫn thơ (cùng Giọng &amp; Style)</span>
+                <label class="field">
+                  <span class="field-label">Style</span>
+                  <input
+                    id="style-input"
+                    name="style"
+                    type="text"
+                    value="calm, warm poetic recitation, unhurried natural pacing, gentle restrained emotion"
+                  />
                 </label>
-                <button type="button" id="suggest-intro-btn" class="btn btn-secondary btn-sm">
-                  Gợi ý Dẫn thơ
+
+                <div class="row-2">
+                  <div class="field">
+                    <div class="intro-head">
+                      <label class="field-label" for="rhythm-select">Preset nhịp</label>
+                      <button type="button" id="suggest-rhythm-btn" class="btn btn-ghost btn-xs">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+                        </svg>
+                        <span>Gợi ý nhịp (AI)</span>
+                      </button>
+                    </div>
+                    <select id="rhythm-select" name="rhythm"></select>
+                  </div>
+                  <label class="field">
+                    <span class="field-label">Preset mix</span>
+                    <select id="mix-preset-select" name="mix_preset"></select>
+                  </label>
+                </div>
+                <div id="rhythm-suggest-status" class="hint-line" role="status" aria-live="polite"></div>
+
+                <div class="field">
+                  <div class="intro-head">
+                    <label class="field-label" for="music-select">Nhạc nền</label>
+                    <div class="inline-actions">
+                      <button type="button" id="music-preview-btn" class="btn btn-ghost btn-xs">
+                        Nghe thử
+                      </button>
+                      <button type="button" id="music-upload-btn" class="btn btn-ghost btn-xs">
+                        Upload nhạc
+                      </button>
+                      <input
+                        id="music-upload-input"
+                        type="file"
+                        accept=".mp3,.m4a,.wav,.flac,.ogg"
+                        class="visually-hidden"
+                        tabindex="-1"
+                        aria-hidden="true"
+                      />
+                      <button type="button" id="music-delete-btn" class="btn btn-ghost btn-xs" disabled>
+                        Xoá track
+                      </button>
+                    </div>
+                  </div>
+                  <select id="music-select" name="music"></select>
+                  <audio id="music-preview-player" class="audio-player hidden" controls preload="none"></audio>
+                  <div id="music-status" class="hint-line" role="status" aria-live="polite"></div>
+                </div>
+              </div>
+
+              <!-- Secondary Accordions grouped into minimal disclosure rows -->
+              <div class="form-section disclosure-group">
+                <details id="voice-explorer" class="disclosure-row">
+                  <summary>
+                    <span class="disclosure-title">Khám phá &amp; Audition giọng mới (vi-VN)</span>
+                    <svg class="drawer-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </summary>
+                  <div class="disclosure-body stack">
+                    <div class="row-3">
+                      <select id="catalog-gender-filter" aria-label="Lọc giới tính">
+                        <option value="">Tất cả giới tính</option>
+                        <option value="female">Nữ (female)</option>
+                        <option value="male">Nam (male)</option>
+                      </select>
+                      <select id="catalog-pitch-filter" aria-label="Lọc cao độ">
+                        <option value="">Tất cả cao độ</option>
+                        <option value="low">Trầm (low)</option>
+                        <option value="medium">Vừa (medium)</option>
+                        <option value="high">Cao (high)</option>
+                      </select>
+                      <button type="button" id="load-voice-catalog-btn" class="btn btn-secondary btn-sm">
+                        Tải catalog
+                      </button>
+                    </div>
+                    <div class="inline-row">
+                      <select id="catalog-voice-select" aria-label="Chọn giọng từ catalog">
+                        <option value="">Bấm &quot;Tải catalog&quot; để quét giọng vi-VN…</option>
+                      </select>
+                      <button type="button" id="audition-voice-btn" class="btn btn-secondary btn-sm" disabled>
+                        Audition 1 câu
+                      </button>
+                    </div>
+                    <input
+                      id="audition-sample-input"
+                      type="text"
+                      value="Trăm năm trong cõi người ta, chữ tài chữ mệnh khéo là ghét nhau."
+                      aria-label="Câu đọc audition"
+                    />
+                    <div id="audition-status" class="hint-line" role="status" aria-live="polite"></div>
+                    <audio id="audition-player" class="audio-player hidden" controls preload="none"></audio>
+                    <div id="voice-save-box" class="stack hidden">
+                      <div class="row-3">
+                        <label class="field">
+                          <span class="field-label">Nhãn giọng</span>
+                          <input id="save-voice-label" type="text" placeholder="VD: Nam trầm miền Nam" />
+                        </label>
+                        <label class="field">
+                          <span class="field-label">f0 min (Hz)</span>
+                          <input id="save-voice-f0-min" class="mono-num" type="number" min="50" max="599" placeholder="VD: 90" />
+                        </label>
+                        <label class="field">
+                          <span class="field-label">f0 max (Hz)</span>
+                          <input id="save-voice-f0-max" class="mono-num" type="number" min="51" max="600" placeholder="VD: 180" />
+                        </label>
+                      </div>
+                      <div class="inline-row">
+                        <label class="field">
+                          <span class="field-label">Ghi chú</span>
+                          <input id="save-voice-notes" type="text" placeholder="Tuỳ chọn" />
+                        </label>
+                        <button type="button" id="save-voice-btn" class="btn btn-mono btn-sm">
+                          Lưu vào voices.yaml
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="disclosure-row">
+                  <summary>
+                    <span class="disclosure-title">Markup tag guide (Gemini TTS)</span>
+                    <svg class="drawer-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </summary>
+                  <div id="markup-guide-body" class="disclosure-body markup-guide-body">
+                    <code>&lt;short pause&gt;</code>, <code>&lt;long pause&gt;</code>,
+                    <code>&lt;breath&gt;</code>, <code>&lt;sigh&gt;</code> •
+                    <strong>VIẾT HOA</strong> chọn lọc từ khoá • cảm xúc tổng thể đặt ở
+                    <strong>Style</strong> (giữ tiết chế, tránh sến).
+                  </div>
+                </details>
+
+                <details id="respell-details" class="disclosure-row">
+                  <summary>
+                    <span class="disclosure-title">Respell — sửa cách đọc (2 tầng: Global &amp; Theo bài)</span>
+                    <svg class="drawer-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </summary>
+                  <div class="disclosure-body stack">
+                    <label class="checkbox-label">
+                      <input id="apply-global-respell" type="checkbox" checked />
+                      <span>Áp dụng Respell Global cho bài này</span>
+                    </label>
+                    <label class="field">
+                      <span class="field-label">Respell riêng theo Bài thơ (mỗi dòng: <code>Từ gốc = Đọc thành</code>)</span>
+                      <textarea
+                        id="job-respell-input"
+                        class="mono-textarea"
+                        rows="2"
+                        placeholder="VD: Nguyễn Du = nguyên du&#10;Kiều = Kiều (giữ nguyên để bỏ qua quy tắc Global)"
+                      ></textarea>
+                    </label>
+                    <div id="respell-merged-list" class="respell-chips"></div>
+                    <label class="field">
+                      <div class="intro-head">
+                        <span class="field-label">Respell Global (dùng chung Web &amp; CLI)</span>
+                        <button type="button" id="save-global-respell-btn" class="btn btn-secondary btn-xs">
+                          Lưu Global
+                        </button>
+                      </div>
+                      <textarea
+                        id="global-respell-input"
+                        class="mono-textarea"
+                        rows="2"
+                        placeholder="VD: Hán-Việt = hán việt"
+                      ></textarea>
+                    </label>
+                    <div id="respell-status" class="hint-line" role="status" aria-live="polite"></div>
+                  </div>
+                </details>
+              </div>
+
+              <div class="form-section intro-box">
+                <div class="intro-head">
+                  <label class="checkbox-label">
+                    <input id="intro-enabled" name="intro_enabled" type="checkbox" checked />
+                    <span>Dẫn thơ (cùng Giọng &amp; Style)</span>
+                  </label>
+                  <button type="button" id="suggest-intro-btn" class="btn btn-ghost btn-xs">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+                    </svg>
+                    <span>Gợi ý Dẫn thơ</span>
+                  </button>
+                </div>
+                <label class="field-label" for="intro-text">Lời dẫn (Dẫn thơ)</label>
+                <textarea
+                  id="intro-text"
+                  name="intro_text"
+                  rows="2"
+                  placeholder="Bấm &quot;Gợi ý Dẫn thơ&quot; để tạo nháp ~30–50 chữ hoặc tự nhập lời dẫn…"
+                ></textarea>
+                <div id="intro-suggest-status" class="hint-line" role="status" aria-live="polite"></div>
+              </div>
+
+              <section class="preview-block" id="preview-section" aria-label="Preview 0đ">
+                <div class="subpanel-head">
+                  <div class="pane-title-group">
+                    <svg class="pane-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4 7V4h16v3" />
+                      <path d="M9 20h6" />
+                      <path d="M12 4v16" />
+                    </svg>
+                    <h3>Preview (0đ)</h3>
+                  </div>
+                  <span id="preview-meter-badge" class="badge mono-num hidden"></span>
+                </div>
+                <div id="preview-panel" class="preview-body">
+                  <p class="muted empty-hint">
+                    Bấm <strong>Xem trước (0đ)</strong> để xem Văn bản đọc, Pause plan và chi phí ước tính trước khi render.
+                  </p>
+                </div>
+              </section>
+            </div>
+
+            <footer class="pane-footer">
+              <div id="form-error" class="alert alert-error hidden" role="alert"></div>
+              <div class="actions">
+                <label class="checkbox-label" title="Bỏ qua bản đọc đã lưu trong cache, luôn gọi TTS sinh Take mới">
+                  <input id="bypass-cache" name="bypass_cache" type="checkbox" />
+                  <span>Sinh mới (bỏ qua cache)</span>
+                </label>
+                <button type="button" id="preview-btn" class="btn btn-secondary">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <span>Xem trước (0đ)</span>
+                </button>
+                <button type="submit" id="render-btn" class="btn btn-primary">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4" />
+                  </svg>
+                  <span>Render</span>
                 </button>
               </div>
-              <textarea
-                id="intro-text"
-                name="intro_text"
-                rows="3"
-                placeholder="Bấm &quot;Gợi ý Dẫn thơ&quot; để tạo nháp ≤35 từ hoặc tự nhập lời dẫn…"
-              ></textarea>
-              <div id="intro-suggest-status" class="hint-line"></div>
-            </div>
-
-            <div id="form-error" class="alert alert-error hidden" role="alert"></div>
-
-            <div class="actions">
-              <button type="button" id="preview-btn" class="btn btn-secondary">
-                Xem trước (0đ)
-              </button>
-              <button type="submit" id="render-btn" class="btn btn-primary">
-                Render
-              </button>
-            </div>
+            </footer>
           </form>
-        </div>
-
-        <section class="panel" id="preview-section" aria-label="Preview 0đ">
-          <div class="panel-head">
-            <h2>Preview (0đ)</h2>
-            <span id="preview-meter-badge" class="badge hidden"></span>
-          </div>
-          <div id="preview-panel" class="preview-body">
-            <p class="muted">
-              Bấm <strong>Xem trước (0đ)</strong> để xem Văn bản đọc, Pause plan và chi phí ước tính trước khi render.
-            </p>
-          </div>
-        </section>
-      </section>
-
-      <!-- CỘT GIỮA: Tiến trình render SSE + Grid Take -->
-      <section class="column" id="col-takes" aria-label="Tiến trình và Takes">
-        <section class="panel" id="progress-panel" aria-label="Tiến trình Job">
-          <div class="panel-head">
-            <h2>Tiến trình Job</h2>
-            <span id="job-state-badge" class="badge">Chưa có Job</span>
-          </div>
-          <div id="job-meta" class="job-meta muted">
-            Chưa chọn hoặc khởi chạy Job nào.
-          </div>
-          <div class="progress-track" aria-label="Tiến trình tổng thể">
-            <div id="progress-bar-fill" class="progress-fill" style="width: 0%"></div>
-          </div>
-          <div class="progress-summary">
-            <span id="progress-percent">0%</span>
-            <span id="progress-cost">Chi phí hiện tại: $0.0000</span>
-          </div>
-          <ul id="stage-list" class="stage-list"></ul>
         </section>
 
-        <section class="panel" id="takes-section" aria-label="Danh sách Take và Score">
-          <div class="panel-head">
-            <h2>Take &amp; Score</h2>
-          </div>
-          <div id="takes-panel">
-            <div id="takes-controls"></div>
-            <div id="takes-grid">
-              <p class="muted">Các Take sau khi render sẽ hiển thị tại đây.</p>
+        <!-- CỘT GIỮA (38%): Pipeline Stepper + Takes & Waveform Comparison -->
+        <section class="column pane-center" id="col-takes" aria-label="Tiến trình và Takes">
+          <section class="pane-block pane-progress" id="progress-panel" aria-label="Tiến trình Job">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+                </svg>
+                <h2>Tiến trình Job</h2>
+                <span id="job-meta" class="job-meta muted">Chưa chọn hoặc khởi chạy Job nào.</span>
+              </div>
+              <div class="progress-head-right">
+                <span id="progress-cost" class="mono-num progress-cost-pill">Chi phí hiện tại: $0.0000</span>
+                <span id="progress-percent" class="mono-num progress-pct-pill">0%</span>
+                <span id="job-state-badge" class="badge mono-num" role="status" aria-live="polite">Chưa có Job</span>
+              </div>
             </div>
-          </div>
-        </section>
-      </section>
+            <div class="progress-body">
+              <div class="progress-track" aria-label="Tiến trình tổng thể">
+                <div id="progress-bar-fill" class="progress-fill" style="width: 0%"></div>
+              </div>
+              <ol id="stage-list" class="stage-stepper"></ol>
+            </div>
+          </section>
 
-      <!-- CỘT PHẢI: Final player + Download + Cost + Log lỗi + Recent -->
-      <section class="column" id="col-output" aria-label="Final, Chi phí, Lỗi và Gần đây">
-        <section class="panel" id="final-panel" aria-label="Final player">
-          <div class="panel-head">
-            <h2>Final</h2>
-            <span id="final-mode-badge" class="badge hidden"></span>
-          </div>
-          <div id="final-summary" class="muted">Chưa có Final audio.</div>
-          <audio id="final-player" class="audio-player" controls preload="metadata"></audio>
-          <div id="final-downloads" class="downloads hidden">
-            <a id="download-wav" class="btn btn-secondary btn-sm" href="#" download="final.wav">
-              Tải WAV
-            </a>
-            <a id="download-mp3" class="btn btn-secondary btn-sm" href="#" download="final.mp3">
-              Tải MP3
-            </a>
-          </div>
-        </section>
-
-        <section class="panel" id="cost-panel" aria-label="Chi phí Job">
-          <div class="panel-head">
-            <h2>Chi phí thực tế</h2>
-            <span id="cost-total-badge" class="badge">$0.0000</span>
-          </div>
-          <dl class="cost-grid" id="cost-breakdown">
-            <dt>TTS</dt>
-            <dd id="cost-tts">$0.0000</dd>
-            <dt>ASR</dt>
-            <dd id="cost-asr">$0.0000</dd>
-            <dt>Text (Dẫn thơ)</dt>
-            <dd id="cost-text">$0.0000</dd>
-            <dt>Tổng cộng</dt>
-            <dd id="cost-total">$0.0000</dd>
-          </dl>
-          <div id="cost-attempt-note" class="hint-line"></div>
+          <section class="pane-block pane-takes" id="takes-section" aria-label="Danh sách Take và Score">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 10v3" />
+                  <path d="M6 6v11" />
+                  <path d="M10 3v18" />
+                  <path d="M14 8v7" />
+                  <path d="M18 5v13" />
+                  <path d="M22 10v3" />
+                </svg>
+                <h2>Take &amp; Score</h2>
+              </div>
+            </div>
+            <div id="takes-panel" class="takes-scroll-area">
+              <div id="takes-controls"></div>
+              <div id="takes-grid">
+                <p class="muted empty-hint">Các Take sau khi render sẽ hiển thị tại đây.</p>
+              </div>
+            </div>
+          </section>
         </section>
 
-        <section class="panel" id="errors-section" aria-label="Log lỗi và Lý do Score">
-          <div class="panel-head">
-            <h2>Log lỗi &amp; Lý do Score</h2>
-          </div>
-          <div id="errors-panel" class="stack">
-            <p class="muted">Chưa có lỗi hoặc lý do Score nào.</p>
-          </div>
-        </section>
+        <!-- CỘT PHẢI (28%): Master Output, Telemetry & History -->
+        <section class="column pane-right" id="col-output" aria-label="Final, Chi phí, Lỗi và Gần đây">
+          <section class="pane-block panel-master" id="final-panel" aria-label="Final player">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+                  <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+                </svg>
+                <h2>Final</h2>
+              </div>
+              <span id="final-mode-badge" class="badge hidden"></span>
+            </div>
 
-        <section class="panel" id="recent-section" aria-label="Render gần đây">
-          <div class="panel-head">
-            <h2>Render gần đây</h2>
-            <button type="button" id="recent-refresh-btn" class="btn btn-secondary btn-sm">
-              Làm mới
-            </button>
-          </div>
-          <div id="recent-panel">
-            <p class="muted">Đang tải danh sách Job…</p>
-          </div>
+            <div class="master-body">
+              <div id="final-summary" class="final-summary muted">Chưa có Final audio.</div>
+              <audio id="final-player" class="audio-native-hidden" preload="metadata"></audio>
+
+              <div id="final-transport" class="daw-transport is-disabled">
+                <button
+                  type="button"
+                  id="final-play-btn"
+                  class="daw-play-btn"
+                  aria-label="Phát hoặc tạm dừng Final audio"
+                  disabled
+                >
+                  <svg class="icon-play" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4" />
+                  </svg>
+                  <svg class="icon-pause hidden" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <rect x="6" y="4" width="4" height="16" />
+                    <rect x="14" y="4" width="4" height="16" />
+                  </svg>
+                </button>
+
+                <div
+                  id="final-scrubber"
+                  class="daw-scrubber"
+                  role="slider"
+                  tabindex="0"
+                  aria-label="Thanh tua Final audio"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="0"
+                >
+                  <canvas id="final-waveform-canvas" class="daw-waveform-canvas" width="320" height="36"></canvas>
+                </div>
+
+                <span id="final-timecode" class="daw-timecode mono-num">00:00 / 00:00</span>
+              </div>
+
+              <div id="final-downloads" class="downloads hidden">
+                <a id="download-wav" class="btn btn-secondary btn-xs" href="#" download="final.wav">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" x2="12" y1="15" y2="3" />
+                  </svg>
+                  <span>Tải WAV</span>
+                </a>
+                <a id="download-mp3" class="btn btn-mono btn-xs" href="#" download="final.mp3">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" x2="12" y1="15" y2="3" />
+                  </svg>
+                  <span>Tải MP3</span>
+                </a>
+              </div>
+            </div>
+          </section>
+
+          <section class="pane-block pane-cost" id="cost-panel" aria-label="Chi phí Job">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="12" x2="12" y1="2" y2="22" />
+                  <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" />
+                </svg>
+                <h2>Chi phí thực tế</h2>
+              </div>
+              <span id="cost-total-badge" class="badge mono-num">$0.0000</span>
+            </div>
+            <div class="cost-body">
+              <dl class="cost-grid" id="cost-breakdown">
+                <div class="cost-cell">
+                  <dt>TTS</dt>
+                  <dd id="cost-tts" class="mono-num">$0.0000</dd>
+                </div>
+                <div class="cost-cell">
+                  <dt>ASR</dt>
+                  <dd id="cost-asr" class="mono-num">$0.0000</dd>
+                </div>
+                <div class="cost-cell">
+                  <dt>Text (Dẫn thơ)</dt>
+                  <dd id="cost-text" class="mono-num">$0.0000</dd>
+                </div>
+                <div class="cost-cell cost-cell-total">
+                  <dt class="cost-total-label">Tổng cộng</dt>
+                  <dd id="cost-total" class="cost-total-val mono-num">$0.0000</dd>
+                </div>
+              </dl>
+              <div id="cost-attempt-note" class="hint-line mono-num"></div>
+            </div>
+          </section>
+
+          <section class="pane-block pane-errors" id="errors-section" aria-label="Log lỗi và Lý do Score">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" x2="12" y1="8" y2="12" />
+                  <line x1="12" x2="12.01" y1="16" y2="16" />
+                </svg>
+                <h2>Log lỗi &amp; Lý do Score</h2>
+              </div>
+            </div>
+            <div id="errors-panel" class="errors-scroll stack">
+              <p class="muted empty-hint">Chưa có lỗi hoặc lý do Score nào.</p>
+            </div>
+          </section>
+
+          <section class="pane-block pane-recent" id="recent-section" aria-label="Render gần đây">
+            <div class="pane-head">
+              <div class="pane-title-group">
+                <svg class="pane-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+                <h2>Render gần đây</h2>
+              </div>
+              <button type="button" id="recent-refresh-btn" class="btn btn-ghost btn-xs">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                  <path d="M3 3v5h5" />
+                  <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                  <path d="M16 16h5v5" />
+                </svg>
+                <span>Làm mới</span>
+              </button>
+            </div>
+            <div class="recent-filters">
+              <input
+                id="recent-search-input"
+                type="search"
+                placeholder="Tìm tên bài, tác giả, Job ID…"
+                aria-label="Tìm kiếm Job"
+              />
+              <select id="recent-state-filter" aria-label="Lọc trạng thái Job">
+                <option value="">Tất cả trạng thái</option>
+                <option value="done">done</option>
+                <option value="partial">partial</option>
+                <option value="failed">failed</option>
+                <option value="running">running</option>
+                <option value="queued">queued</option>
+              </select>
+            </div>
+            <div id="recent-panel" class="recent-scroll">
+              <p class="muted empty-hint">Đang tải danh sách Job…</p>
+            </div>
+          </section>
         </section>
-      </section>
+      </div>
     </main>
 
     <script type="module" src="/static/app.js"></script>

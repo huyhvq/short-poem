@@ -549,7 +549,17 @@ test("renderTakesPanel renders Take grid, waveforms, breakdown, badges, and wire
   const audios = findAll(container, (el) => el.tagName === "AUDIO");
   assert.equal(audios.length, 3);
   assert.equal(audios[0].src, "/api/jobs/job-abc123/files/take1.wav");
-  assert.equal(audios[1].controls, true);
+  // The native element is driven by the custom transport and must not take a tab stop.
+  assert.equal(audios[1].controls, false);
+  assert.equal(audios[1].getAttribute("tabindex"), "-1");
+  assert.equal(audios[1].getAttribute("aria-hidden"), "true");
+
+  // Mini-transport controls & tabular timecodes
+  const playButtons = findAll(container, (el) => el.getAttribute("data-role") === "take-play-btn");
+  assert.equal(playButtons.length, 3);
+  const timecodes = findAll(container, (el) => el.getAttribute("data-role") === "take-timecode");
+  assert.equal(timecodes.length, 3);
+  assert.match(timecodes[0].textContent, /\d{2}:\d{2} \/ \d{2}:\d{2}/);
 
   // Waveform canvases loaded from each take's audio_url
   assert.deepEqual(fetchedWaveUrls, [
@@ -560,6 +570,9 @@ test("renderTakesPanel renders Take grid, waveforms, breakdown, badges, and wire
   const canvases = findAll(container, (el) => el.tagName === "CANVAS");
   assert.equal(canvases.length, 3);
   assert.ok(canvases[0]._ops.some((op) => op.op === "fillRect"));
+  // The waveform is the keyboard seek affordance now.
+  assert.equal(canvases[0].getAttribute("tabindex"), "0");
+  assert.equal(canvases[0].getAttribute("role"), "slider");
 
   // Check card text contains Take numbers, badges, breakdown & deduction notes
   assert.match(cards[0].textContent, /Take 1/);
@@ -597,6 +610,49 @@ test("renderTakesPanel renders Take grid, waveforms, breakdown, badges, and wire
   assert.equal(appendBtn.disabled, false);
   appendBtn.click();
   assert.deepEqual(appendCalls, [2]);
+});
+
+test("renderTakesPanel reuses cached waveform peaks across rebuilds", async () => {
+  const doc = createMockDocument();
+  const job = makeSampleJob();
+  const url = "/api/jobs/job-cache/files/take1.wav";
+  const cachedJob = {
+    ...job,
+    job_id: "job-cache",
+    takes: [{ ...job.takes[0], audio_url: url }],
+  };
+  const fetched = [];
+  class FakeAudioContext {
+    async decodeAudioData() {
+      return {
+        duration: 11.2,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array([0.1, -0.5, 0.8, -0.3]),
+      };
+    }
+    async close() {}
+  }
+  const waveformDeps = {
+    fetchFn: async (requested) => {
+      fetched.push(requested);
+      return {
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+          return new ArrayBuffer(8);
+        },
+      };
+    },
+    AudioContextCtor: FakeAudioContext,
+    binCount: 4,
+  };
+
+  renderTakesPanel(doc.createElement("div"), { job: cachedJob, waveformDeps });
+  await new Promise((r) => setTimeout(r, 10));
+  renderTakesPanel(doc.createElement("div"), { job: cachedJob, waveformDeps });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(fetched.filter((requested) => requested === url).length, 1);
 });
 
 test("renderTakesPanel disables append button when at takes_max or busy", () => {
@@ -679,6 +735,7 @@ test("formatRecentEntry formats metadata and error indicators", () => {
   assert.equal(ok.state, "done");
   assert.equal(ok.hasError, false);
   assert.match(ok.costText, /\$0\.0325/);
+  assert.match(ok.timeText, /^\d{2}:\d{2}:\d{2}$/);
 
   const corrupt = formatRecentEntry({
     job_id: "job-bad",
@@ -753,4 +810,59 @@ test("renderRecentPanel renders list, error indicator, active job, refresh, and 
   assert.ok(refreshBtn);
   refreshBtn.click();
   assert.equal(refreshed, 1);
+});
+
+test("renderTakesPanel wires music selection + retry-score, and renderRecentPanel wires delete", () => {
+  const doc = createMockDocument();
+  const takesContainer = doc.createElement("div");
+  let remixArgs = null;
+  let retryForceVal = null;
+
+  renderTakesPanel(takesContainer, {
+    job: {
+      ...makeSampleJob(),
+      music: "music/rain.mp3",
+      stages: { score: { status: "failed" } },
+    },
+    presets: { mix: { selected: "san_khau", presets: [{ name: "san_khau", label: "Sân khấu" }] } },
+    musicTracks: [
+      { name: "default.m4a", path: "music/default.m4a", is_default: true },
+      { name: "rain.mp3", path: "music/rain.mp3", is_default: false },
+    ],
+    busy: false,
+    onRemix: (preset, music) => {
+      remixArgs = { preset, music };
+    },
+    onRetryScore: (forceAsr) => {
+      retryForceVal = forceAsr;
+    },
+  });
+
+  const musicSelect = findOne(takesContainer, (el) => el.getAttribute("data-role") === "music-select");
+  assert.equal(musicSelect.value, "music/rain.mp3");
+  const remixBtn = findOne(takesContainer, (el) => el.getAttribute("data-role") === "remix-btn");
+  remixBtn.click();
+  assert.deepEqual(remixArgs, { preset: "san_khau", music: "music/rain.mp3" });
+
+  const forceCb = findOne(takesContainer, (el) => el.getAttribute("data-role") === "force-asr-checkbox");
+  forceCb.checked = true;
+  const retryScoreBtn = findOne(takesContainer, (el) => el.getAttribute("data-role") === "retry-score-btn");
+  retryScoreBtn.click();
+  assert.equal(retryForceVal, true);
+
+  const recentContainer = doc.createElement("div");
+  const deleted = [];
+  renderRecentPanel(recentContainer, {
+    jobs: [
+      { job_id: "job-done", title: "Bài A", state: "done", cost_usd: 0.01 },
+      { job_id: "job-run", title: "Bài B", state: "running", cost_usd: 0.01 },
+    ],
+    onDeleteJob: (id) => deleted.push(id),
+  });
+  const delButtons = findAll(recentContainer, (el) => el.getAttribute("data-role") === "recent-delete-btn");
+  assert.equal(delButtons.length, 2);
+  assert.equal(delButtons[0].disabled, false);
+  assert.equal(delButtons[1].disabled, true);
+  delButtons[0].click();
+  assert.deepEqual(deleted, ["job-done"]);
 });

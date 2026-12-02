@@ -188,7 +188,7 @@ async def test_suggest_intro_for_job_stores_draft_and_text_cost(tmp_path):
 async def test_suggest_intro_for_job_records_billed_rejected_draft(tmp_path):
     job_dir, _, before = await _render(tmp_path, takes=2)
     text_provider = FakeTextProvider(
-        text=" ".join(["từ"] * 40) + ".", cost_usd=0.0003
+        text=" ".join(["từ"] * 65) + ".", cost_usd=0.0003
     )
 
     with pytest.raises(IntroSuggestionError):
@@ -407,7 +407,9 @@ async def test_retry_intro_and_mix_rerenders_only_intro_and_keeps_takes(tmp_path
     )
 
     assert len(tts.calls) == 1
-    assert tts.calls[0] == ("Dẫn thơ mới.", "fake-voice", "slow")
+    assert tts.calls[0][0] == "Dẫn thơ mới."
+    assert tts.calls[0][1] == "fake-voice"
+    assert "narration" in tts.calls[0][2].lower()
     for name, data in take_files_before.items():
         assert (job_dir / name).read_bytes() == data
     assert manifest["intro"]["text"] == "Dẫn thơ mới."

@@ -1,13 +1,13 @@
-# Take identity and cache key
+Status: accepted
 
-Mỗi **Take** là một lần sinh audio bất biến về danh tính, được định danh bằng hash của provider, model, giọng, style, văn bản đọc, provider options, chỉ số take và một run nonce. Cache chỉ dựa trên text+voice+style sẽ gộp N take thành một bản; run nonce cho phép "render lại" tạo candidate mới, trong khi đổi take hoặc mix vẫn đọc lại PCM đã cache mà không gọi lại provider.
+# Quality-gated content-addressed cache by slot index
 
-Pause repair sau khi sinh được phép ghi đè `takeN.wav` và word timestamps của ASR; cache vẫn giữ PCM gốc từ provider. Take bất biến về danh tính/cache key, không bất biến byte-for-byte sau repair.
+Cache TTS lưu theo nội dung thay vì gắn `run_nonce` ngẫu nhiên mỗi lần chạy: khóa cache của **Take** là hash của `(provider, model, voice, style, speech_text, options, slot_index)`, còn **Dẫn thơ** và mẫu audition dùng khóa `(provider, model, voice, style, normalized_text, options)`. Nhờ vậy, khi tinh chỉnh **Bài thơ** hoặc **Preset mix** mà giữ nguyên **Dẫn thơ**, lời dẫn được tái sử dụng 0đ; khi render lại cùng **Bài thơ** và cấu hình với `bypass_cache=False`, các slot đã có trong cache cũng được tái sử dụng ngay.
+
+Với **Take** của **Bài thơ**, việc ghi vào `TTSCache` chỉ diễn ra **sau khi chấm Score** và chỉ nhận các **Take** đạt chuẩn (`not hard_fail` và `not unscored`), lưu kèm PCM đã qua `pause repair` cùng transcript/word timestamps của ASR. Các **Take** bị **Hard-fail** vẫn được lưu tại `jobs/<id>/takeN.wav` để người dùng nghe lỗi theo ADR-0005 nhưng không đưa vào cache dùng chung. Khi muốn sinh biến thể mới hoàn toàn, người dùng dùng thao tác render thêm **Take** (tăng `slot_index`) hoặc bật `bypass_cache=True`.
 
 ## Consequences
 
-- Render lại cùng một bài thơ không trả về audio cũ; muốn tái sử dụng phải chỉ định run cũ.
-- Cache tăng theo số take; MVP không evict, có thể thêm lệnh dọn sau.
-- ASR transcript và score được lưu theo take_id để không phải chấm lại.
-- Pause repair ghi đè `takeN.wav` + `asr/takeN.json`; cache PCM gốc không đổi nên audio take có thể khác cache sau repair.
-- Đổi provider/model tạo namespace cache mới; không tái sử dụng audio của provider khác.
+- Cache hit của **Take** tái sử dụng cả PCM sạch lẫn kết quả ASR (0đ TTS và 0đ ASR), không phải chạy lại `pause repair`.
+- `TTSCache` không bị làm bẩn bởi các bản đọc nuốt chữ hoặc thiếu nhịp (**Hard-fail**).
+- Đổi **Provider**, model, **Giọng**, **Style** hoặc **Văn bản đọc** tự động sang namespace khóa mới.
