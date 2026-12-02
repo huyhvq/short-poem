@@ -248,6 +248,7 @@ def test_jobs_list_and_unknown_job(tmp_path):
         {"poem": "Một dòng", "rhythm": "khong_co"},
         {"poem": "Một dòng", "mix_preset": "khong_co"},
         {"poem": "\n".join(f"Dòng số {i}" for i in range(1, 34))},
+        {"poem": "\n".join(" ".join(["tiếng"] * 29) for _ in range(10))},
         {"poem": "Một dòng <pause 1s> dài"},
         {"poem": "Một dòng hai", "speech_text": "Một dòng <whisper> hai"},
         {"poem": "Một dòng hai", "intro": True, "intro_text": "Dẫn <unknown tag> thơ"},

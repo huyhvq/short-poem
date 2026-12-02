@@ -140,6 +140,10 @@ def create_app(
         finally:
             if start_worker:
                 await worker.stop()
+            for provider in (tts_provider, asr_provider, text_provider):
+                aclose = getattr(provider, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
     app = FastAPI(title="short-poem", lifespan=lifespan)
 
@@ -168,10 +172,15 @@ def create_app(
         if not body.poem or not body.poem.strip():
             raise HTTPException(status_code=400, detail="poem không được rỗng")
         try:
-            validate_poem_limits(body.poem)
+            respell_map = validate_respell_entries(body.respell)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"respell không hợp lệ: {exc}") from exc
+        try:
+            validate_poem_limits(body.poem, respell_map=respell_map)
             validate_angle_tags(body.poem)
-            if body.speech_text:
+            if body.speech_text and body.speech_text.strip():
                 validate_angle_tags(body.speech_text)
+                validate_poem_limits(body.speech_text)
             if body.intro and body.intro_text:
                 validate_angle_tags(body.intro_text)
         except ValueError as exc:
@@ -207,10 +216,6 @@ def create_app(
                 detail=f"không có Preset mix {body.mix_preset!r} "
                 f"(đã có: {sorted(mix_book.presets)})",
             )
-        try:
-            respell_map = validate_respell_entries(body.respell)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"respell không hợp lệ: {exc}") from exc
         try:
             job_music, _disk_music = normalize_music_choice(
                 body.music, music_dir=music_dir_p, default_music=music

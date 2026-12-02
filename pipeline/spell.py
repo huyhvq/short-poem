@@ -134,12 +134,33 @@ _ROMAN_CONTEXT_RE = re.compile(
 )
 _YEAR_RANGE_RE = re.compile(r"\b(1\d{3}|20\d{2})\s*[-–—]\s*(1\d{3}|20\d{2})\b")
 _DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b")
-_PERCENT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
-_DECIMAL_RE = re.compile(r"\b(\d+),(\d+)\b")
+_PERCENT_RE = re.compile(r"(\d+)(?:[.,](\d+))?\s*%")
+_DECIMAL_RE = re.compile(r"\b(\d+),(\d+)\b|\b(\d+)\.(\d{1,2})\b(?!\d)")
 _ABBREV_RE = re.compile(
     r"(?<!\w)(?:" + "|".join(re.escape(k) for k in sorted(DEFAULT_ABBREV_MAP, key=len, reverse=True)) + r")(?!\w)"
 )
 _ABBREV_LOWER = {k.casefold(): v for k, v in DEFAULT_ABBREV_MAP.items()}
+
+
+def _spell_fractional_digits(frac: str) -> str:
+    """Đọc phần thập phân, giữ các số `0` đứng đầu (vd `05` -> `không năm`)."""
+    zeros = len(frac) - len(frac.lstrip("0"))
+    parts = ["không"] * zeros
+    rest = frac.lstrip("0")
+    if rest:
+        n_rest = int(rest)
+        if n_rest <= 999_999_999:
+            parts.append(spell_int_vi(n_rest))
+        else:
+            parts.extend(spell_number(int(ch)) for ch in rest)
+    return " ".join(parts)
+
+
+def _spell_decimal(whole: str, frac: str) -> str | None:
+    w_num = int(whole)
+    if w_num > 999_999_999 or len(frac) > 9:
+        return None
+    return f"{spell_int_vi(w_num)} phẩy {_spell_fractional_digits(frac)}"
 
 
 def spell_numbers(text: str) -> tuple[str, list[str]]:
@@ -174,13 +195,26 @@ def spell_numbers(text: str) -> tuple[str, list[str]]:
         return parts
 
     out = _DATE_RE.sub(_date, out)
-    out = _PERCENT_RE.sub(lambda m: f"{m.group(1)} phần trăm", out)
-    out = _DECIMAL_RE.sub(
-        lambda m: f"{spell_int_vi(int(m.group(1)))} phẩy {spell_int_vi(int(m.group(2)))}"
-        if int(m.group(1)) <= 999_999_999 and int(m.group(2)) <= 999_999_999
-        else m.group(0),
-        out,
-    )
+
+    def _percent(m: re.Match) -> str:
+        whole, frac = m.group(1), m.group(2)
+        if frac is not None:
+            spelled_dec = _spell_decimal(whole, frac)
+            if spelled_dec is not None:
+                return f"{spelled_dec} phần trăm"
+            return m.group(0)
+        w_num = int(whole)
+        if w_num <= 999_999_999:
+            return f"{spell_int_vi(w_num)} phần trăm"
+        return m.group(0)
+
+    def _decimal(m: re.Match) -> str:
+        whole = m.group(1) if m.group(1) is not None else m.group(3)
+        frac = m.group(2) if m.group(2) is not None else m.group(4)
+        return _spell_decimal(whole, frac) or m.group(0)
+
+    out = _PERCENT_RE.sub(_percent, out)
+    out = _DECIMAL_RE.sub(_decimal, out)
 
     def _num(m: re.Match) -> str:
         token = m.group(0)

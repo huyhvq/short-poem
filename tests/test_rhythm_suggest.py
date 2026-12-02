@@ -289,3 +289,27 @@ def test_cli_rhythm_suggest_fake_json(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc_info:
         rhythm_suggest_main([str(poem_file), "--fake", "--json"])
     assert "Gợi ý nhịp không hợp lệ" in str(exc_info.value)
+
+
+def test_segment_count_and_emphasis_lines_skips_pos1():
+    # Bài 10 dòng ngắn (< 80 tiếng, 1 Phân khúc) giữ trần 1 vocal tag; emphasis_lines bỏ pos 1 dòng 1.
+    raw = json.dumps(
+        {
+            "preset": "tu_nhien",
+            "line_breaks": [[], [2]],
+            "pause_seconds": {"ngat": 0.16, "nghi_dong": 0.30, "nghi_kho": 0.65},
+            "markup_tags": [
+                {"line": 1, "position": 0, "tag": "<sigh>"},
+                {"line": 2, "position": 0, "tag": "<breath>"},
+            ],
+            "emphasis_lines": [1, 2],
+            "style_hint": "calm poetic recitation",
+            "reason": "ok",
+        }
+    )
+    suggestion = validate_rhythm_suggestion(raw, "Ơi\nNghe tiếng gió về đêm nay")
+    line_tags = suggestion.rhythm.line_tags
+    assert line_tags == {0: ((0, "<sigh>"),)}
+    # Dòng 1 chỉ có 1 tiếng (line 1, pos 1) nên phải bị bỏ qua, không CAPS tiếng mở đầu.
+    assert suggestion.emphasis_spans[0].syllable_positions == ()
+    assert suggestion.emphasis_spans[1].syllable_positions == (6,)

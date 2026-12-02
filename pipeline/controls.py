@@ -23,7 +23,7 @@ from .mix import mix_job
 from .preview import build_preview
 from .render import render_takes, take_manifest_entry, write_take_wav
 from .respell import validate_respell_entries
-from .rhythm import RhythmPreset
+from .rhythm import RhythmPreset, load_rhythm_book
 from .rhythm_suggest import (
     MARKUP_TAG_GUIDE,
     format_markup_tags_payload,
@@ -395,6 +395,48 @@ def _drop_stale_final(store: JobStore, previous_index: int | None) -> dict:
     return store.update(apply)
 
 
+def _resolve_segment_gap_s(manifest: dict) -> float:
+    """Lấy `nghi_kho` từ `rhythm_config` / Preset nhịp của Job khi ghép Phân khúc."""
+    rhythm_cfg = manifest.get("rhythm_config")
+    if isinstance(rhythm_cfg, dict):
+        pause_cfg = rhythm_cfg.get("pause_seconds")
+        if isinstance(pause_cfg, dict) and pause_cfg.get("nghi_kho") is not None:
+            return float(pause_cfg["nghi_kho"])
+    book = load_rhythm_book()
+    preset = book.get(manifest.get("rhythm"))
+    return float(preset.pause_seconds["nghi_kho"])
+
+
+def _reapply_override_if_needed(
+    store: JobStore,
+    updated: dict,
+    *,
+    was_override: bool,
+    override_index: int | None,
+    override_reason: str,
+) -> dict:
+    """Giữ selection `override` sau khi `score_job` chạy lại Auto-pick."""
+    if (
+        not was_override
+        or override_index is None
+        or not any(
+            int(take["index"]) == int(override_index)
+            for take in updated.get("takes") or []
+        )
+    ):
+        return updated
+
+    def reapply(current: dict) -> dict:
+        current["selected_take"] = int(override_index)
+        current["selected_mode"] = "override"
+        current["selected_reason"] = override_reason
+        for take in current.get("takes") or []:
+            take["selected"] = int(take["index"]) == int(override_index)
+        return current
+
+    return store.update(reapply)
+
+
 # ---------------------------------------------------------------- append Take
 
 
@@ -433,6 +475,7 @@ async def append_takes(
     voice, style, inferred_name, inferred_model = _take_provider_context(manifest)
     provider_name = provider_name or inferred_name
     model = model or inferred_model
+    segment_gap_s = _resolve_segment_gap_s(manifest)
     start_index = max(int(take.get("index", -1)) for take in takes) + 1
     run_nonce = run_nonce or secrets.token_hex(8)
 
@@ -457,6 +500,7 @@ async def append_takes(
             model=model,
             cost_log=cost_log,
             start_index=start_index,
+            segment_gap_s=segment_gap_s,
             bypass_cache=bypass_cache,
         )
     except Exception:
@@ -522,26 +566,13 @@ async def append_takes(
             thresholds=thresholds or {},
             cache=cache,
         )
-        updated = store.read()
-        if (
-            was_override
-            and override_index is not None
-            and any(
-                int(take["index"]) == int(override_index)
-                for take in updated.get("takes") or []
-            )
-        ):
-            def reapply(current: dict) -> dict:
-                current["selected_take"] = int(override_index)
-                current["selected_mode"] = "override"
-                current["selected_reason"] = override_reason
-                for take in current.get("takes") or []:
-                    take["selected"] = (
-                        int(take["index"]) == int(override_index)
-                    )
-                return current
-
-            updated = store.update(reapply)
+        updated = _reapply_override_if_needed(
+            store,
+            store.read(),
+            was_override=was_override,
+            override_index=override_index,
+            override_reason=override_reason,
+        )
 
     return _drop_stale_final(store, selection_before)
 
@@ -730,24 +761,13 @@ async def retry_score_and_mix(
         cache=cache,
     )
 
-    updated = store.read()
-    if (
-        was_override
-        and prev_selected is not None
-        and any(
-            int(take["index"]) == int(prev_selected)
-            for take in updated.get("takes") or []
-        )
-    ):
-        def reapply(current: dict) -> dict:
-            current["selected_take"] = int(prev_selected)
-            current["selected_mode"] = "override"
-            current["selected_reason"] = override_reason
-            for take in current.get("takes") or []:
-                take["selected"] = int(take["index"]) == int(prev_selected)
-            return current
-
-        updated = store.update(reapply)
+    updated = _reapply_override_if_needed(
+        store,
+        store.read(),
+        was_override=was_override,
+        override_index=prev_selected,
+        override_reason=override_reason,
+    )
 
     selected_take = updated.get("selected_take")
     selected_entry = next(

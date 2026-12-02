@@ -430,13 +430,33 @@ def _emphasis_overrides(
     return {line: tuple(positions) for line, positions in out.items()}
 
 
-def validate_poem_limits(poem_text: str) -> None:
+def validate_poem_limits(
+    poem_text: str,
+    *,
+    respell_map: dict[str, str] | None = None,
+) -> None:
     """Fail-fast nếu Bài thơ rỗng hoặc vượt trần `32 Dòng` / `280 Tiếng`."""
-    raw_lines = [line.strip() for line in unicodedata.normalize("NFC", poem_text or "").splitlines() if line.strip()]
+    raw_lines = [
+        line.strip()
+        for line in unicodedata.normalize("NFC", poem_text or "").splitlines()
+        if line.strip()
+    ]
     if not raw_lines:
         raise ValueError("Bài thơ rỗng")
     if len(raw_lines) > MAX_POEM_LINES:
-        raise ValueError(f"Bài thơ có {len(raw_lines)} Dòng, vượt giới hạn tối đa {MAX_POEM_LINES} Dòng.")
+        raise ValueError(
+            f"Bài thơ có {len(raw_lines)} Dòng, vượt giới hạn tối đa {MAX_POEM_LINES} Dòng."
+        )
+    total_syll = 0
+    for line in raw_lines:
+        cleaned, _ = clean_text_for_ear(line)
+        spelled, _ = spell_numbers(apply_respell(cleaned, respell_map))
+        toks = [t for t in spelled.split() if not _ANGLE_TAG_RE.fullmatch(t)]
+        total_syll += len(_syllable_token_indexes(toks))
+    if total_syll > MAX_POEM_SYLLABLES:
+        raise ValueError(
+            f"Bài thơ có {total_syll} Tiếng, vượt giới hạn tối đa {MAX_POEM_SYLLABLES} Tiếng."
+        )
 
 
 def normalize(

@@ -55,6 +55,10 @@ def test_spell_numbers_for_ear_extended_cases():
     assert "Thành phố Hồ Chí Minh" in text
     assert warnings == []
 
+    dot_pct, _ = spell_numbers("tăng 12.5% và tỷ lệ 0,05")
+    assert "mười hai phẩy năm phần trăm" in dot_pct
+    assert "không phẩy không năm" in dot_pct
+
 
 def test_invalid_date_does_not_spell_invalid_month():
     text, _ = spell_numbers("tỷ lệ 3/15")

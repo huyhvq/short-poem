@@ -337,7 +337,10 @@ def _sanitize_emphasis(
                 continue
             line_idx = line_no - 1
             if 0 <= line_idx < n_lines and norm_lines[line_idx].syllables > 0:
-                selected_positions[line_idx] = (norm_lines[line_idx].syllables,)
+                end_pos = norm_lines[line_idx].syllables
+                if line_idx == 0 and end_pos == 1:
+                    continue
+                selected_positions[line_idx] = (end_pos,)
     else:
         return None
 
@@ -357,14 +360,20 @@ def _sanitize_markup_tags(
     raw_tags: Any,
     norm_lines: list[Any],
     line_caesura: dict[int, tuple[int, ...]],
+    *,
+    segment_count: int | None = None,
 ) -> dict[int, tuple[tuple[int, str], ...]]:
     """Lọc & ép ngưỡng chống sến cho Gemini markup tags theo dòng (<= 1 <breath>/Phân khúc, tối đa 3/bài)."""
     if not isinstance(raw_tags, list) or not norm_lines:
         return {}
 
     n_lines = len(norm_lines)
-    # Ước lượng số Phân khúc (~10 dòng/phân khúc) -> tối đa 1 <breath>/phân khúc, trần 3/bài.
-    est_segments = max(1, (n_lines + 9) // 10)
+    total_syll = sum(int(getattr(ln, "syllables", 0)) for ln in norm_lines)
+    est_segments = (
+        max(1, segment_count)
+        if segment_count is not None
+        else max(1, (n_lines + 9) // 10, (total_syll + 79) // 80)
+    )
     max_vocal_tags = min(3, est_segments)
     vocal_count = 0
     sigh_count = 0
@@ -461,7 +470,10 @@ def validate_rhythm_suggestion(
     )
     pause_seconds = _sanitize_pause_seconds(data.get("pause_seconds"), base)
     line_tags = _sanitize_markup_tags(
-        data.get("markup_tags"), norm.lines, line_caesura
+        data.get("markup_tags"),
+        norm.lines,
+        line_caesura,
+        segment_count=len(norm.segments) or 1,
     )
     emphasis_spans = _sanitize_emphasis(
         data.get("emphasis"),
