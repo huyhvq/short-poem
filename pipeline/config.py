@@ -51,8 +51,29 @@ class Config:
     takes_default: int = 3
     takes_max: int = 5
     music_path: str = "music/default.m4a"
+    oidc_issuer_url: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    oidc_session_secret: str = ""
+    oidc_scopes: str = "openid profile email"
+    oidc_allowed_groups: tuple[str, ...] = ()
+    oidc_session_ttl_sec: int = 604800
+    app_base_url: str = ""
     providers: dict = field(default_factory=dict)
     voices: dict = field(default_factory=dict)
+
+    @property
+    def oidc_enabled(self) -> bool:
+        return bool(self.oidc_issuer_url.strip())
+
+    def resolved_oidc_scopes(self) -> str:
+        scopes = [s for s in self.oidc_scopes.split() if s]
+        for required in ("openid",):
+            if required not in scopes:
+                scopes.insert(0, required)
+        if self.oidc_allowed_groups and "groups" not in scopes:
+            scopes.append("groups")
+        return " ".join(scopes)
 
     @classmethod
     def load(
@@ -82,6 +103,12 @@ class Config:
             if raw_max_tokens != ""
             else text_cfg.get("max_output_tokens", 65536)
         )
+        raw_allowed_groups = merged.get("OIDC_ALLOWED_GROUPS", "")
+        oidc_allowed_groups = tuple(
+            item.strip() for item in raw_allowed_groups.split(",") if item.strip()
+        )
+        raw_session_ttl = merged.get("OIDC_SESSION_TTL_SEC", "").strip()
+        oidc_session_ttl_sec = int(raw_session_ttl) if raw_session_ttl else 604800
         return cls(
             gemini_api_key=merged.get("GEMINI_API_KEY", ""),
             tts_provider=merged.get("TTS_PROVIDER", "gemini"),
@@ -101,6 +128,14 @@ class Config:
             takes_default=int(merged.get("TAKES_DEFAULT", "3")),
             takes_max=int(merged.get("TAKES_MAX", "5")),
             music_path=merged.get("MUSIC_PATH", "music/default.m4a"),
+            oidc_issuer_url=merged.get("OIDC_ISSUER_URL", "").strip().rstrip("/"),
+            oidc_client_id=merged.get("OIDC_CLIENT_ID", "").strip(),
+            oidc_client_secret=merged.get("OIDC_CLIENT_SECRET", "").strip(),
+            oidc_session_secret=merged.get("OIDC_SESSION_SECRET", "").strip(),
+            oidc_scopes=(merged.get("OIDC_SCOPES") or "openid profile email").strip(),
+            oidc_allowed_groups=oidc_allowed_groups,
+            oidc_session_ttl_sec=oidc_session_ttl_sec,
+            app_base_url=merged.get("APP_BASE_URL", "").strip().rstrip("/"),
             providers=providers,
             voices=voices,
         )

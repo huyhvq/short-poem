@@ -68,6 +68,14 @@ export function formatRecentEntry(entry) {
     mixPreset: String(entry?.mix_preset || ""),
     music: String(entry?.music || ""),
     selectedMode: String(entry?.selected_mode || ""),
+    createdBy:
+      entry?.created_by && typeof entry.created_by === "object"
+        ? {
+            sub: String(entry.created_by.sub || ""),
+            name: String(entry.created_by.name || ""),
+            email: String(entry.created_by.email || ""),
+          }
+        : null,
     displayTitle,
     state,
     costUsd,
@@ -242,6 +250,20 @@ export function renderRecentPanel(
           "span",
           { className: "recent-created", title: entry.createdAt || undefined },
           entry.displayTimeText || entry.createdAt
+        )
+      );
+    }
+    const ownerLabel = entry.createdBy?.name || entry.createdBy?.email || "";
+    if (ownerLabel) {
+      metaLeft.appendChild(
+        createEl(
+          doc,
+          "span",
+          {
+            className: "recent-owner",
+            title: entry.createdBy?.email || ownerLabel,
+          },
+          ownerLabel
         )
       );
     }

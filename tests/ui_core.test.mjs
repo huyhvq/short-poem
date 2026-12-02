@@ -339,8 +339,11 @@ test("filterRecentJobs and needsScoreRetry match query, state, and unscored take
   );
 });
 
-test("DEFAULT_STYLE omits long pauses between lines and buildRenderPayload sets bypass_cache", () => {
-  assert.equal(DEFAULT_STYLE.includes("long pauses between lines"), false);
+test("DEFAULT_STYLE matches Northern Hanoi default and buildRenderPayload sets bypass_cache", () => {
+  assert.equal(
+    DEFAULT_STYLE,
+    "Lyrical Northern Hanoi female voice, deep warm tone, slow deliberate recitation, tender and solemn emotion, long pauses between lines, calm studio recording.",
+  );
 
   const resDefault = buildRenderPayload({
     poem: "Dòng một\nDòng hai",
@@ -396,4 +399,18 @@ test("buildRenderPayload validates and includes intro_delay_sec and outro_tail_s
   assert.equal(omitted.ok, true);
   assert.equal(omitted.payload.intro_delay_sec, null);
   assert.equal(omitted.payload.outro_tail_sec, null);
+  assert.equal(omitted.payload.intro_style, null);
+
+  const withIntroStyle = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 1,
+    introEnabled: true,
+    introText: "Lời dẫn thử nghiệm.",
+    introStyle: "Warm intimate Northern Hanoi narration.",
+  });
+  assert.equal(withIntroStyle.ok, true);
+  assert.equal(
+    withIntroStyle.payload.intro_style,
+    "Warm intimate Northern Hanoi narration.",
+  );
 });

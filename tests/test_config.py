@@ -95,13 +95,21 @@ gemini:
 
 def test_style_sanitization_and_intro_style_derivation():
     from pipeline.constants import (
+        DEFAULT_INTRO_STYLE,
         DEFAULT_STYLE,
         derive_intro_style,
         sanitize_style_prompt,
     )
 
-    assert "long pauses between lines" not in DEFAULT_STYLE.lower()
-    assert len(DEFAULT_STYLE.split()) <= 16
+    assert DEFAULT_STYLE == (
+        "Lyrical Northern Hanoi female voice, deep warm tone, slow deliberate recitation, "
+        "tender and solemn emotion, long pauses between lines, calm studio recording."
+    )
+    assert DEFAULT_INTRO_STYLE == derive_intro_style(DEFAULT_STYLE)
+    assert "northern hanoi female voice" in DEFAULT_INTRO_STYLE.lower()
+    assert "recitation" not in DEFAULT_INTRO_STYLE.lower()
+    assert "literary narration" in DEFAULT_INTRO_STYLE.lower()
+    assert derive_intro_style(None) == DEFAULT_INTRO_STYLE
 
     cleaned, warnings = sanitize_style_prompt(
         "Northern Hanoi female voice, 39-year-old, deep warm poetic recitation, long pauses between lines"

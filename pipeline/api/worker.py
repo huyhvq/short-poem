@@ -10,6 +10,7 @@ import asyncio
 from pathlib import Path
 
 from ..cache import TTSCache
+from ..constants import normalize_style_prompt
 from ..fakes import FakeTTSProvider
 from ..jobstore import (
     JobStore,
@@ -122,7 +123,7 @@ class RenderWorker:
         try:
             takes = self.resolve_takes(request)
             voice = self.resolve_voice(request)
-            style = request.style or self.config.tts_style
+            style = normalize_style_prompt(request.style, fallback=self.config.tts_style)
             provider_name, model = self._provider_identity()
             music = request.music or self.music_path
             disk_music = resolve_disk_music_path(
@@ -161,6 +162,7 @@ class RenderWorker:
                 concurrency=self.config.tts_concurrency,
                 intro_enabled=bool(request.intro),
                 intro_text=request.intro_text,
+                intro_style=request.intro_style,
                 rhythm=rhythm_arg,
                 respell_map=respell_map,
                 apply_global_respell=bool(request.apply_global_respell),

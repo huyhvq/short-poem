@@ -9,6 +9,18 @@ export class ApiError extends Error {
   }
 }
 
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = typeof handler === "function" ? handler : null;
+}
+
+function handleUnauthorized(status) {
+  if (status === 401 && unauthorizedHandler) {
+    unauthorizedHandler();
+  }
+}
+
 async function requestJson(url, options = {}) {
   const response = await fetch(url, {
     headers: {
@@ -29,10 +41,15 @@ async function requestJson(url, options = {}) {
   }
 
   if (!response.ok) {
+    handleUnauthorized(response.status);
     const parsed = extractApiError(response.status, body);
     throw new ApiError(response.status, parsed.message, parsed.job);
   }
   return body;
+}
+
+export function getAuthMe() {
+  return requestJson("/api/auth/me", { method: "GET" });
 }
 
 export function getHealth() {
@@ -95,6 +112,7 @@ export async function uploadMusicTrack(file) {
     }
   }
   if (!response.ok) {
+    handleUnauthorized(response.status);
     const parsed = extractApiError(response.status, body);
     throw new ApiError(response.status, parsed.message, parsed.job);
   }

@@ -28,6 +28,7 @@ class RecentJob:
     mix_preset: str = ""
     music: str = ""
     selected_mode: str = ""
+    created_by: dict[str, str] | None = None
 
     def as_json(self) -> dict:
         data = asdict(self)
@@ -63,6 +64,12 @@ def load_recent(
                 )
             )
             continue
+        raw_owner = manifest.get("created_by")
+        created_by = (
+            {str(k): str(v) for k, v in raw_owner.items() if v}
+            if isinstance(raw_owner, dict)
+            else None
+        )
         entries.append(
             RecentJob(
                 job_id=manifest["job_id"],
@@ -76,6 +83,7 @@ def load_recent(
                 mix_preset=manifest.get("mix_preset") or "",
                 music=manifest.get("music") or "",
                 selected_mode=manifest.get("selected_mode") or "",
+                created_by=created_by,
             )
         )
     entries.sort(key=lambda entry: entry.created_at, reverse=True)

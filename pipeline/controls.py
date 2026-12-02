@@ -101,8 +101,9 @@ def _record_text_result(
     provider_name: str,
     model: str,
     draft: str | None = None,
+    intro_style: str | None = None,
 ) -> dict:
-    """Cộng cost text vào manifest + cost log; tuỳ chọn lưu draft vào intro."""
+    """Cộng cost text vào manifest + cost log; tuỳ chọn lưu draft & intro_style vào intro."""
     billed = result.cost.usd if result.cost else 0.0
     attempt_cost = attempt_cost_usd(result.attempts, billed)
     entries = make_attempt_entries(
@@ -130,6 +131,8 @@ def _record_text_result(
             intro = current.setdefault("intro", {})
             intro["text"] = draft
             intro["enabled"] = True
+            if intro_style:
+                intro["style"] = intro_style
         return current
 
     updated = store.update(apply)
@@ -320,13 +323,21 @@ async def suggest_rhythm_draft(
 
 
 async def suggest_intro_draft(
-    text_provider, poem: str, *, title: str = "", author: str = ""
+    text_provider,
+    poem: str,
+    *,
+    title: str = "",
+    author: str = "",
+    style: str = "",
 ) -> dict:
-    """Gợi ý draft **Dẫn thơ** (chỉ text provider, không TTS)."""
-    result = await suggest_intro(text_provider, poem, title=title, author=author)
+    """Gợi ý draft **Dẫn thơ** và `intro_style` (chỉ text provider, không TTS)."""
+    result = await suggest_intro(
+        text_provider, poem, title=title, author=author, style=style
+    )
     billed = result.cost.usd if result.cost else 0.0
     return {
         "draft": result.text,
+        "intro_style": result.intro_style,
         "cost_usd": billed,
         "request_id": result.request_id,
     }
@@ -339,8 +350,9 @@ async def suggest_intro_for_job(
     poem: str | None = None,
     title: str | None = None,
     author: str | None = None,
+    style: str | None = None,
 ) -> dict:
-    """Gợi ý Dẫn thơ cho Job rồi lưu draft + cost text vào manifest."""
+    """Gợi ý Dẫn thơ cho Job rồi lưu draft + intro_style + cost text vào manifest."""
     job_dir = Path(job_dir)
     store, manifest = _read_manifest(job_dir)
     # Gợi ý khi Job đang render có thể bị reset manifest giữa chừng; chỉ chạy khi idle.
@@ -350,11 +362,12 @@ async def suggest_intro_for_job(
         title = manifest.get("title") or ""
     if author is None:
         author = manifest.get("author") or ""
+    poem_style = style if style is not None else (manifest.get("style") or "")
     provider_name, model = _provider_identity(text_provider)
 
     try:
         result = await suggest_intro(
-            text_provider, poem_text, title=title, author=author
+            text_provider, poem_text, title=title, author=author, style=poem_style
         )
     except IntroSuggestionError as exc:
         # Lời gọi đã bill: ghi cost text/attempt rồi vẫn báo lỗi cho caller.
@@ -371,8 +384,14 @@ async def suggest_intro_for_job(
         provider_name=provider_name,
         model=model,
         draft=result.text,
+        intro_style=result.intro_style,
     )
-    return {"draft": result.text, "cost_usd": billed, "job": updated}
+    return {
+        "draft": result.text,
+        "intro_style": result.intro_style,
+        "cost_usd": billed,
+        "job": updated,
+    }
 
 
 def _drop_stale_final(store: JobStore, previous_index: int | None) -> dict:
@@ -762,6 +781,7 @@ async def retry_intro_and_mix(
     *,
     tts_provider,
     text: str | None = None,
+    intro_style: str | None = None,
     preset: str | None = None,
     music_manifest: str | None = None,
     music_path: Path | str | None = None,
@@ -810,6 +830,7 @@ async def retry_intro_and_mix(
         job_dir,
         tts_provider=tts_provider,
         text=text,
+        intro_style=intro_style,
         cache=cache,
         bypass_cache=bypass_cache,
     )

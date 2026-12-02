@@ -421,11 +421,17 @@ def test_voice_catalog_audition_save_hot_reload_and_per_job_f0_band(make_phase2_
         assert cat[0]["saved"] is False
 
         # 2. Audition 1 câu -> sinh WAV mẫu, đo F0 ~110 Hz và gợi ý f0_band quanh 110 Hz
+        custom_style = "Northern Vietnamese female voice, warm slow poetic recitation, suited for classic verse"
         aud = client.post(
             "/api/voices/audition",
-            json={"voice_id": "male-south", "sample": "Trăm năm trong cõi người ta."},
+            json={
+                "voice_id": "male-south",
+                "style": custom_style,
+                "sample": "Trăm năm trong cõi người ta.",
+            },
         )
         assert aud.status_code == 200, aud.text
+        assert _tts.calls[-1]["style"] == custom_style
         adata = aud.json()
         assert adata["cost_usd"] > 0
         assert 100 <= adata["f0_median_hz"] <= 120

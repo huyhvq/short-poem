@@ -26,8 +26,16 @@
           <span class="subtitle">Console đọc thơ chậm, trầm, ngắt nhịp &amp; mix sân khấu</span>
         </div>
       </div>
-      <div id="health-banner" class="health-banner" role="status" aria-live="polite">
-        Đang kiểm tra hệ thống…
+      <div class="topbar-right">
+        <div id="health-banner" class="health-banner" role="status" aria-live="polite">
+          Đang kiểm tra hệ thống…
+        </div>
+        <div id="auth-user-bar" class="auth-user-bar hidden">
+          <span id="auth-user-label" class="auth-user-label"></span>
+          <form method="post" action="/auth/logout" class="auth-logout-form">
+            <button type="submit" id="auth-logout-btn" class="btn btn-ghost btn-xs">Đăng xuất</button>
+          </form>
+        </div>
       </div>
     </header>
 
@@ -110,7 +118,7 @@
                     id="style-input"
                     name="style"
                     type="text"
-                    value="calm, warm poetic recitation, unhurried natural pacing, gentle restrained emotion"
+                    value="Lyrical Northern Hanoi female voice, deep warm tone, slow deliberate recitation, tender and solemn emotion, long pauses between lines, calm studio recording."
                   />
                 </label>
 
@@ -339,6 +347,15 @@
                   rows="2"
                   placeholder="Bấm &quot;Gợi ý Dẫn thơ&quot; để tạo nháp ~30–50 chữ hoặc tự nhập lời dẫn…"
                 ></textarea>
+                <label class="field">
+                  <span class="field-label">Prompt dẫn thơ (Style TTS)</span>
+                  <input
+                    id="intro-style-input"
+                    name="intro_style"
+                    type="text"
+                    placeholder="Tự gợi ý sau khi bấm &quot;Gợi ý Dẫn thơ&quot; hoặc nhập Style TTS riêng cho Dẫn thơ…"
+                  />
+                </label>
                 <div id="intro-suggest-status" class="hint-line" role="status" aria-live="polite"></div>
               </div>
 

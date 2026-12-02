@@ -4,7 +4,7 @@
  */
 
 export const DEFAULT_STYLE =
-  "calm, warm poetic recitation, unhurried natural pacing, gentle restrained emotion";
+  "Lyrical Northern Hanoi female voice, deep warm tone, slow deliberate recitation, tender and solemn emotion, long pauses between lines, calm studio recording.";
 
 export const MAX_PADDING_SEC = 60;
 
@@ -193,6 +193,8 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
   const introEnabled = Boolean(form?.introEnabled);
   const introTrimmed =
     typeof form?.introText === "string" ? form.introText.trim() : "";
+  const introStyleTrimmed =
+    typeof form?.introStyle === "string" ? form.introStyle.trim() : "";
 
   if (introEnabled && !introTrimmed) {
     return {
@@ -241,6 +243,10 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
     takes: takesNum,
     intro: introEnabled && introTrimmed.length > 0,
     intro_text: introEnabled && introTrimmed.length > 0 ? introTrimmed : null,
+    intro_style:
+      introEnabled && introTrimmed.length > 0 && introStyleTrimmed
+        ? introStyleTrimmed
+        : null,
     bypass_cache: Boolean(form?.bypassCache),
   };
 

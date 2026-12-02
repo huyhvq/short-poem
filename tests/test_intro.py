@@ -8,6 +8,7 @@ import pytest
 from pipeline.audio import wav_bytes_to_pcm
 from pipeline.fakes import FakeTextProvider, FakeTTSProvider
 from pipeline.intro import (
+    INTRO_ANGLES,
     IntroJobError,
     IntroSuggestionError,
     build_intro_prompt,
@@ -35,9 +36,21 @@ def test_build_intro_prompt_contains_constraints_and_context():
     assert "1 đến 3 câu" in prompt
     assert "tiểu sử" in prompt.lower()
     assert "sáo rỗng" in prompt.lower()
+    assert "không bắt buộc nhắc" in prompt.lower()
+    assert "mời bạn cùng lắng nghe" in prompt.lower()
     assert "Truyện Kiều" in prompt
     assert "Nguyễn Du" in prompt
     assert "Trăm năm trong cõi người ta" in prompt
+
+
+def test_build_intro_prompt_supports_varied_creative_angles():
+    assert len(INTRO_ANGLES) >= 5
+    prompts = [
+        build_intro_prompt(POEM, title="Truyện Kiều", author="Nguyễn Du", angle=key)
+        for key, _ in INTRO_ANGLES
+    ]
+    assert len(set(prompts)) == len(INTRO_ANGLES)
+    assert any("không nhắc tên bài thơ và không nhắc tên tác giả" in p.lower() for p in prompts)
 
 
 def test_normalize_intro_text_collapses_whitespace_and_strips_quotes():
@@ -82,9 +95,34 @@ async def test_suggest_intro_calls_only_text_provider_and_normalizes():
     )
 
     assert result.text == "Câu một. Câu hai."
+    assert result.intro_style
     assert len(text_provider.calls) == 1
     assert "Truyện Kiều" in text_provider.calls[0]
     assert tts.calls == []
+
+
+async def test_suggest_intro_parses_json_draft_and_intro_style():
+    json_payload = (
+        '```json\n'
+        '{"draft": "Ngoài hiên mưa vừa tạnh, lòng người cũng dịu lại đôi phần.", '
+        '"intro_style": "Northern Hanoi female voice, soft intimate literary narration, unhurried warm pacing."}\n'
+        '```'
+    )
+    text_provider = FakeTextProvider(text=json_payload)
+    result = await suggest_intro(
+        text_provider,
+        POEM,
+        title="Truyện Kiều",
+        author="Nguyễn Du",
+        style="Northern Hanoi female voice, slow deliberate recitation.",
+    )
+
+    assert result.text == "Ngoài hiên mưa vừa tạnh, lòng người cũng dịu lại đôi phần."
+    assert (
+        result.intro_style
+        == "Northern Hanoi female voice, soft intimate literary narration, unhurried warm pacing."
+    )
+    assert "Northern Hanoi female voice, slow deliberate recitation." in text_provider.calls[0]
 
 
 async def test_suggest_intro_rejects_model_that_breaks_constraints():
@@ -213,6 +251,24 @@ async def test_retry_intro_keeps_takes_rerenders_only_intro(tmp_path):
     )
     # takes cũ + 2 lần intro (lần render đầu + retry)
     assert retried["cost"]["tts"] == pytest.approx(0.001 + 0.001 + 0.002)
+
+
+async def test_retry_intro_accepts_explicit_intro_style_override(tmp_path):
+    await _make_fake_job(tmp_path)
+    job_dir = tmp_path / "job"
+    tts = FakeTTSProvider(duration_s=1.2, cost_usd=0.0015)
+    custom_intro_style = "Warm intimate Hanoi narration, soft breath, natural conversational cadence."
+
+    retried = await retry_intro(
+        job_dir,
+        tts_provider=tts,
+        text="Dẫn thơ với style riêng.",
+        intro_style=custom_intro_style,
+    )
+
+    assert tts.calls == [("Dẫn thơ với style riêng.", "fake-voice", custom_intro_style)]
+    assert retried["intro"]["style"] == custom_intro_style
+    assert retried["intro"]["provider"]["style"] == custom_intro_style
 
 
 async def test_retry_intro_requires_existing_takes(tmp_path):

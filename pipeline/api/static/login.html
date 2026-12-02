@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>short-poem — Đăng nhập Pocket ID</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0c0e;
+        --surface: #121417;
+        --surface-recessed: #0e1013;
+        --surface-elevated: #181a1f;
+        --border: #24262b;
+        --border-input: #262930;
+        --text: #f3f4f6;
+        --text-secondary: #b8bdc7;
+        --muted: #8b919e;
+        --accent: #f59e0b;
+        --accent-hover: #fbbf24;
+        --err: #ef4444;
+        --err-text: #fca5a5;
+        --err-soft: rgba(239, 68, 68, 0.12);
+        --sans: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html, body {
+        margin: 0;
+        min-height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+        font-size: 14px;
+        line-height: 1.5;
+        -webkit-font-smoothing: antialiased;
+      }
+      body {
+        display: grid;
+        place-items: center;
+        padding: 24px;
+      }
+      .login-card {
+        width: 100%;
+        max-width: 420px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 28px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+      }
+      .brand-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+      .brand-mark {
+        width: 34px;
+        height: 34px;
+        border-radius: 6px;
+        display: grid;
+        place-items: center;
+        color: var(--accent);
+        background: var(--surface-recessed);
+        border: 1px solid var(--border-input);
+        flex-shrink: 0;
+      }
+      .brand-title {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+      .studio-tag {
+        font-family: var(--mono);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        padding: 2px 6px;
+        border-radius: 3px;
+        color: var(--text-secondary);
+        background: var(--surface-elevated);
+        border: 1px solid var(--border-input);
+      }
+      .lead {
+        margin: 0 0 20px;
+        color: var(--text-secondary);
+        font-size: 13px;
+      }
+      .alert-error {
+        margin: 0 0 16px;
+        padding: 10px 12px;
+        border-radius: 5px;
+        border: 1px solid rgba(239, 68, 68, 0.4);
+        background: var(--err-soft);
+        color: var(--err-text);
+        font-size: 12.5px;
+        word-break: break-word;
+      }
+      .hidden {
+        display: none;
+      }
+      .login-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        width: 100%;
+        padding: 10px 16px;
+        border-radius: 6px;
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        background: var(--accent);
+        color: #0b0c0e;
+        font-weight: 650;
+        font-size: 13.5px;
+        text-decoration: none;
+        cursor: pointer;
+        transition: background 140ms ease;
+      }
+      .login-btn:hover {
+        background: var(--accent-hover);
+      }
+      .login-btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .footnote {
+        margin: 16px 0 0;
+        color: var(--muted);
+        font-size: 11.5px;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="login-card">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <path d="M4 10v4" />
+            <path d="M8 6v12" />
+            <path d="M12 3v18" />
+            <path d="M16 7v10" />
+            <path d="M20 10v4" />
+          </svg>
+        </div>
+        <div class="brand-title">
+          <h1>short-poem</h1>
+          <span class="studio-tag">TTS Console</span>
+        </div>
+      </div>
+
+      <p class="lead">
+        Console đọc thơ ngắn, ngắt nhịp &amp; mix sân khấu. Đăng nhập bằng passkey qua Pocket ID để tiếp tục.
+      </p>
+
+      <div id="login-error" class="alert-error hidden" role="alert"></div>
+
+      <a id="pocket-id-login-btn" class="login-btn" href="/auth/login">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+          <polyline points="10 17 15 12 10 7" />
+          <line x1="15" x2="3" y1="12" y2="12" />
+        </svg>
+        <span>Đăng nhập với Pocket ID</span>
+      </a>
+
+      <p class="footnote">Xác thực OpenID Connect (PKCE) bởi Pocket ID</p>
+    </main>
+
+    <script>
+      (function () {
+        const params = new URLSearchParams(window.location.search);
+        const errorText = params.get("error");
+        const errorBox = document.getElementById("login-error");
+        if (errorText && errorBox) {
+          errorBox.textContent = errorText;
+          errorBox.classList.remove("hidden");
+        }
+        const nextPath = params.get("next");
+        const btn = document.getElementById("pocket-id-login-btn");
+        if (btn && nextPath && nextPath.startsWith("/") && !nextPath.startsWith("//")) {
+          btn.href = "/auth/login?next=" + encodeURIComponent(nextPath);
+        }
+      })();
+    </script>
+  </body>
+</html>

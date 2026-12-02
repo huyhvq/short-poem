@@ -331,6 +331,56 @@ def test_files_endpoint_serves_audio_and_rejects_traversal(tmp_path):
 
 
 @requires_ffmpeg
+def test_render_preserves_custom_style_verbatim_to_tts(tmp_path):
+    custom_style = (
+        "Lyrical Northern Hanoi female voice, deep warm tone, slow deliberate recitation, "
+        "tender and solemn emotion, long pauses between lines, calm studio recording."
+    )
+    tts = FakeTTSProvider()
+    with _client(tmp_path, tts=tts) as client:
+        job_id = _start_render(
+            client,
+            takes=1,
+            style=custom_style,
+            intro=True,
+            intro_text="Mời bạn lắng nghe bài thơ.",
+        )
+        manifest = _wait_finished(client, job_id)
+
+        assert manifest["state"] == "done"
+        assert manifest["style"] == custom_style
+        assert manifest["warnings"] == []
+        assert manifest["takes"][0]["provider"]["style"] == custom_style
+        # Lời dẫn thơ chuyển recitation -> literary narration nhưng không cắt xén Style tuỳ chỉnh
+        expected_intro_style = custom_style.replace("recitation", "literary narration")
+        assert manifest["intro"]["provider"]["style"] == expected_intro_style
+        assert [call[2] for call in tts.calls] == [expected_intro_style, custom_style]
+
+
+@requires_ffmpeg
+def test_render_uses_explicit_intro_style_over_derived(tmp_path):
+    poem_style = "Lyrical Northern Hanoi female voice, slow deliberate recitation."
+    explicit_intro_style = "Warm intimate Hanoi literary narration, gentle conversational tone."
+    tts = FakeTTSProvider()
+    with _client(tmp_path, tts=tts) as client:
+        job_id = _start_render(
+            client,
+            takes=1,
+            style=poem_style,
+            intro=True,
+            intro_text="Mời bạn lắng nghe bài thơ.",
+            intro_style=explicit_intro_style,
+        )
+        manifest = _wait_finished(client, job_id)
+
+        assert manifest["state"] == "done"
+        assert manifest["style"] == poem_style
+        assert manifest["intro"]["style"] == explicit_intro_style
+        assert manifest["intro"]["provider"]["style"] == explicit_intro_style
+        assert [call[2] for call in tts.calls] == [explicit_intro_style, poem_style]
+
+
+@requires_ffmpeg
 def test_render_applies_intro_delay_and_outro_tail_overrides(tmp_path):
     with _client(tmp_path) as client:
         job_id = _start_render(

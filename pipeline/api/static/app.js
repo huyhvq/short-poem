@@ -3,6 +3,7 @@ import {
   auditionVoice,
   deleteJob,
   deleteMusicTrack,
+  getAuthMe,
   getGlobalRespell,
   getHealth,
   getJob,
@@ -18,6 +19,7 @@ import {
   saveGlobalRespell,
   saveVoice,
   selectTake,
+  setUnauthorizedHandler,
   startRender,
   subscribeJobEvents,
   suggestIntro,
@@ -71,6 +73,8 @@ const state = {
 
 const el = {
   healthBanner: document.getElementById("health-banner"),
+  authUserBar: document.getElementById("auth-user-bar"),
+  authUserLabel: document.getElementById("auth-user-label"),
   renderForm: document.getElementById("render-form"),
   poemInput: document.getElementById("poem-input"),
   poemGutter: document.getElementById("poem-gutter"),
@@ -121,6 +125,7 @@ const el = {
   bypassCache: document.getElementById("bypass-cache"),
   introEnabled: document.getElementById("intro-enabled"),
   introText: document.getElementById("intro-text"),
+  introStyleInput: document.getElementById("intro-style-input"),
   suggestIntroBtn: document.getElementById("suggest-intro-btn"),
   introSuggestStatus: document.getElementById("intro-suggest-status"),
   bootstrapError: document.getElementById("bootstrap-error"),
@@ -215,6 +220,7 @@ function readFormValues() {
     bypassCache: Boolean(el.bypassCache && el.bypassCache.checked),
     introEnabled: el.introEnabled.checked,
     introText: el.introText.value,
+    introStyle: el.introStyleInput ? el.introStyleInput.value : "",
   };
 }
 
@@ -662,7 +668,9 @@ function renderProgress() {
 
   if (prog.job_id) {
     const title = state.activeJob?.title ? ` — ${state.activeJob.title}` : "";
-    el.jobMeta.textContent = `${prog.job_id}${title}`;
+    const owner = state.activeJob?.created_by?.name || state.activeJob?.created_by?.email || "";
+    const ownerText = owner ? ` · ${owner}` : "";
+    el.jobMeta.textContent = `${prog.job_id}${title}${ownerText}`;
     el.jobMeta.classList.remove("muted");
   } else {
     el.jobMeta.textContent = "Chưa chọn hoặc khởi chạy Job nào.";
@@ -997,12 +1005,18 @@ function renderErrorsAndScoresPanel(job) {
 
   if (diag.introFailed) {
     const prefill = job.intro?.text || el.introText.value || "";
+    const prefillStyle =
+      job.intro?.style ||
+      job.intro?.provider?.style ||
+      (el.introStyleInput ? el.introStyleInput.value : "") ||
+      "";
     chunks.push(`
       <div class="retry-intro-box">
         <div class="diag-head">
           <span>Thử lại Dẫn thơ (giữ nguyên các Take đã sinh)</span>
         </div>
         <textarea id="retry-intro-text" rows="2">${escapeHtml(prefill)}</textarea>
+        <input id="retry-intro-style" type="text" value="${escapeHtml(prefillStyle)}" placeholder="Prompt / Style TTS dẫn thơ (tuỳ chọn)…" />
         <div class="actions">
           <button type="button" id="retry-intro-btn" class="btn btn-primary btn-sm">
             Thử lại Dẫn thơ &amp; Mix
@@ -1298,6 +1312,10 @@ function hydrateFormFromJob(job, poemText) {
   if (job.intro) {
     el.introEnabled.checked = Boolean(job.intro.enabled);
     el.introText.value = job.intro.text || "";
+    if (el.introStyleInput) {
+      el.introStyleInput.value =
+        job.intro.style || job.intro.provider?.style || "";
+    }
   }
 }
 
@@ -1359,8 +1377,12 @@ async function handleSuggestIntro() {
       poem: form.poem,
       title: form.title,
       author: form.author,
+      style: form.style,
     });
     el.introText.value = res.draft || "";
+    if (el.introStyleInput) {
+      el.introStyleInput.value = res.intro_style || "";
+    }
     el.introEnabled.checked = true;
     el.introSuggestStatus.textContent = `Đã gợi ý Dẫn thơ (${formatUsd(
       res.cost_usd,
@@ -1645,7 +1667,7 @@ async function handleAuditionVoice() {
   try {
     const res = await auditionVoice({
       voice_id: voiceId,
-      style: el.styleInput.value || DEFAULT_STYLE,
+      style: el.styleInput.value.trim() || DEFAULT_STYLE,
       sample: el.auditionSampleInput?.value || "",
     });
     const candidate = state.voiceCatalog.find((v) => v.id === voiceId) || {};
@@ -1843,11 +1865,18 @@ async function handleRetryIntro() {
   if (!state.activeJobId || state.busy) return;
   showFormError("");
   const retryTextEl = document.getElementById("retry-intro-text");
+  const retryStyleEl = document.getElementById("retry-intro-style");
   const text = retryTextEl ? retryTextEl.value.trim() : el.introText.value.trim();
+  const introStyle = retryStyleEl
+    ? retryStyleEl.value.trim()
+    : el.introStyleInput
+      ? el.introStyleInput.value.trim()
+      : "";
   setBusy(true);
   try {
     const res = await retryIntro(state.activeJobId, {
       text: text || null,
+      intro_style: introStyle || null,
       mix_preset: el.mixPresetSelect.value || null,
       music: state.activeJob?.music || el.musicSelect?.value || null,
     });
@@ -1925,7 +1954,23 @@ async function loadBootstrapConfig() {
   renderTakesSection();
 }
 
+function renderAuthUser(authInfo) {
+  if (!el.authUserBar || !el.authUserLabel) return;
+  if (!authInfo || !authInfo.oidc_enabled || !authInfo.user) {
+    el.authUserBar.classList.add("hidden");
+    el.authUserLabel.textContent = "";
+    return;
+  }
+  const label = authInfo.user.name || authInfo.user.email || authInfo.user.sub;
+  el.authUserLabel.textContent = label;
+  el.authUserLabel.title = authInfo.user.email || label;
+  el.authUserBar.classList.remove("hidden");
+}
+
 async function init() {
+  setUnauthorizedHandler(() => {
+    window.location.assign("/?error=" + encodeURIComponent("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."));
+  });
   el.poemInput.addEventListener("input", () => {
     updateLineCount();
     state.rhythmConfig = null;
@@ -1991,16 +2036,18 @@ async function init() {
   updateLineCount();
   renderProgress();
 
-  // Tải song song các module UI, health, presets, nhạc nền & Respell Global
-  const [takesMod, recentMod, healthRes] = await Promise.all([
+  // Tải song song các module UI, health, auth, presets, nhạc nền & Respell Global
+  const [takesMod, recentMod, healthRes, authRes] = await Promise.all([
     import("./takes.js").catch(() => null),
     import("./recent.js").catch(() => null),
     settle(getHealth()),
+    settle(getAuthMe()),
   ]);
 
   state.takesModule = takesMod;
   state.recentModule = recentMod;
 
+  renderAuthUser(authRes.value);
   renderHealth(healthRes.value);
   await loadBootstrapConfig();
   await refreshRecentJobs();

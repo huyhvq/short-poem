@@ -49,6 +49,7 @@ def test_root_serves_console_html(tmp_path):
         'id="takes-input"',
         'id="intro-enabled"',
         'id="intro-text"',
+        'id="intro-style-input"',
         'id="suggest-intro-btn"',
         'id="preview-btn"',
         'id="render-btn"',

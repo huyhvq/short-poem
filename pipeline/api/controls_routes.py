@@ -88,6 +88,7 @@ class IntroSuggestRequest(BaseModel):
     poem: str
     title: str = ""
     author: str = ""
+    style: str = ""
 
 
 class JobPreviewRequest(BaseModel):
@@ -107,10 +108,12 @@ class JobIntroSuggestRequest(BaseModel):
     poem: str | None = None
     title: str | None = None
     author: str | None = None
+    style: str | None = None
 
 
 class IntroRetryRequest(BaseModel):
     text: str | None = None
+    intro_style: str | None = None
     mix_preset: str | None = None
     music: str | None = None
     intro_delay_sec: float | None = None
@@ -431,7 +434,11 @@ async def post_intro_suggest(body: IntroSuggestRequest, request: Request):
         raise HTTPException(status_code=400, detail="poem không được rỗng")
     try:
         return await suggest_intro_draft(
-            state.text_provider, body.poem, title=body.title, author=body.author
+            state.text_provider,
+            body.poem,
+            title=body.title,
+            author=body.author,
+            style=body.style,
         )
     except Exception as exc:  # noqa: BLE001
         _raise_http(exc)
@@ -450,11 +457,13 @@ async def post_job_intro_suggest(
             poem=body.poem,
             title=body.title,
             author=body.author,
+            style=body.style,
         )
     except Exception as exc:  # noqa: BLE001
         _raise_http(exc, request=request, job_id=job_id)
     return {
         "draft": result["draft"],
+        "intro_style": result["intro_style"],
         "cost_usd": result["cost_usd"],
         "job": _job_payload(request, job_id, result["job"]),
     }
@@ -473,6 +482,7 @@ async def post_intro_retry(job_id: str, body: IntroRetryRequest, request: Reques
             job_dir,
             tts_provider=state.tts_provider,
             text=body.text,
+            intro_style=body.intro_style,
             preset=body.mix_preset,
             music_manifest=music_manifest,
             music_path=disk_music,

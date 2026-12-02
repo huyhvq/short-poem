@@ -94,8 +94,63 @@ def test_stateless_intro_suggest_uses_text_provider_only(make_client):
 
     assert response.status_code == 200, response.text
     assert response.json()["draft"]
+    assert response.json()["intro_style"]
     assert len(text.calls) == 1
     assert tts.calls == []
+
+
+def test_intro_suggest_returns_generated_intro_style_and_retry_uses_it(make_client):
+    suggested_json = json.dumps(
+        {
+            "draft": "Chiều xuống rất khẽ, chỉ còn tiếng gió lùa qua mái hiên.",
+            "intro_style": "Northern Hanoi female voice, gentle nostalgic literary narration, soft studio tone.",
+        },
+        ensure_ascii=False,
+    )
+    with make_client(text=FakeTextProvider(text=suggested_json, cost_usd=0.0002)) as (
+        client,
+        tts,
+        _,
+        text,
+    ):
+        suggest_resp = client.post(
+            "/api/intro/suggest",
+            json={
+                "poem": POEM,
+                "style": "Lyrical Northern Hanoi female voice, slow deliberate recitation.",
+            },
+        )
+        assert suggest_resp.status_code == 200, suggest_resp.text
+        suggested = suggest_resp.json()
+        assert (
+            suggested["draft"]
+            == "Chiều xuống rất khẽ, chỉ còn tiếng gió lùa qua mái hiên."
+        )
+        assert (
+            suggested["intro_style"]
+            == "Northern Hanoi female voice, gentle nostalgic literary narration, soft studio tone."
+        )
+        assert "Lyrical Northern Hanoi female voice" in text.calls[0]
+
+        job = _render(client)
+        job_suggest_resp = client.post(
+            f"/api/jobs/{job['job_id']}/intro/suggest", json={}
+        )
+        assert job_suggest_resp.status_code == 200, job_suggest_resp.text
+        job_suggested = job_suggest_resp.json()
+        assert job_suggested["intro_style"] == suggested["intro_style"]
+        assert job_suggested["job"]["intro"]["style"] == suggested["intro_style"]
+
+        edited_style = "Intimate Northern Hanoi narration, calm and unhurried."
+        retry_resp = client.post(
+            f"/api/jobs/{job['job_id']}/intro/retry",
+            json={"text": suggested["draft"], "intro_style": edited_style},
+        )
+        assert retry_resp.status_code == 200, retry_resp.text
+        retried_job = retry_resp.json()["job"]
+        assert retried_job["intro"]["style"] == edited_style
+        assert retried_job["intro"]["provider"]["style"] == edited_style
+        assert tts.calls[-1][2] == edited_style
 
 
 def test_job_preview_reads_poem_and_manifest_rhythm(make_client):

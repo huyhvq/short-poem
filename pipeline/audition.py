@@ -20,7 +20,7 @@ import httpx
 from .audio import pcm_to_wav_bytes
 from .cache import TTSCache, audition_cache_id
 from .config import Config
-from .constants import sanitize_style_prompt
+from .constants import normalize_style_prompt
 from .f0 import estimate_f0_median
 from .tts import GeminiTTSProvider
 
@@ -125,7 +125,7 @@ async def synthesize_audition_samples(
 ) -> list[dict]:
     """Render câu mẫu cho từng candidate, lưu `<out_dir>/<voice_id>.wav`, đo F0 và gợi ý f0_band."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    clean_style, _ = sanitize_style_prompt(style)
+    clean_style = normalize_style_prompt(style)
     model_name = str(getattr(provider, "model", "") or "")
     results: list[dict] = []
     for candidate in voices:

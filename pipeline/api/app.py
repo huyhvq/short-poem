@@ -11,12 +11,12 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..config import REPO_ROOT, Config
-from ..constants import sanitize_style_prompt
+from ..constants import normalize_style_prompt
 from ..jobstore import JobStore, ManifestError
 from ..mix import MixPresetError, load_mix_book, resolve_mix_padding
 from ..music import MusicPathError, normalize_music_choice
@@ -35,6 +35,13 @@ from ..voices import (
     DEFAULT_VOICES_PATH,
     decorate_voices_payload,
     load_voices_data,
+)
+from .auth import (
+    PocketIDOIDCClient,
+    SignedCookieCodec,
+    build_auth_router,
+    register_auth_middleware,
+    validate_oidc_config,
 )
 from .controls_routes import router as controls_router
 from .events import event_stream
@@ -97,9 +104,11 @@ def create_app(
     voices_path: str | Path | None = None,
     respell_path: str | Path | None = None,
     voice_catalog_fetcher=None,
+    oidc_http_client=None,
     start_worker: bool = True,
 ) -> FastAPI:
     config = config or Config.load()
+    validate_oidc_config(config)
     voices_path_p = Path(voices_path) if voices_path is not None else DEFAULT_VOICES_PATH
     if voices_path is not None:
         config = replace(config, voices=load_voices_data(voices_path_p))
@@ -131,6 +140,13 @@ def create_app(
         respell_path=respell_path_p,
     )
 
+    oidc_client = PocketIDOIDCClient(config, http_client=oidc_http_client)
+    cookie_codec = (
+        SignedCookieCodec(config.oidc_session_secret)
+        if config.oidc_enabled
+        else None
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_worker:
@@ -140,12 +156,14 @@ def create_app(
         finally:
             if start_worker:
                 await worker.stop()
+            await oidc_client.aclose()
             for provider in (tts_provider, asr_provider, text_provider):
                 aclose = getattr(provider, "aclose", None)
                 if callable(aclose):
                     await aclose()
 
     app = FastAPI(title="short-poem", lifespan=lifespan)
+    register_auth_middleware(app, config, cookie_codec)
 
     app.state.config = config
     app.state.tts_provider = tts_provider
@@ -162,13 +180,14 @@ def create_app(
     app.state.voices_path = voices_path_p
     app.state.respell_path = respell_path_p
     app.state.voice_catalog_fetcher = voice_catalog_fetcher
+    app.state.oidc_client = oidc_client
     app.state.worker = worker
 
     def _job_store(job_id: str) -> JobStore:
         return JobStore(jobs_root / job_id)
 
     @app.post("/api/render", status_code=202)
-    async def render(body: RenderRequest):
+    async def render(body: RenderRequest, request: Request):
         if not body.poem or not body.poem.strip():
             raise HTTPException(status_code=400, detail="poem không được rỗng")
         try:
@@ -216,6 +235,7 @@ def create_app(
                 detail=f"không có Preset mix {body.mix_preset!r} "
                 f"(đã có: {sorted(mix_book.presets)})",
             )
+        mix_preset = body.mix_preset or mix_book.selected
         selected_mix_preset = mix_book.get(mix_preset)
         try:
             intro_delay_sec, outro_tail_sec, _ = resolve_mix_padding(
@@ -240,12 +260,14 @@ def create_app(
 
         active_config = app.state.config
         voice = worker.resolve_voice(body)
-        style, _style_warnings = sanitize_style_prompt(
-            body.style or active_config.tts_style,
+        style = normalize_style_prompt(
+            body.style,
             fallback=active_config.tts_style,
         )
-        mix_preset = body.mix_preset or mix_book.selected
         rhythm = body.rhythm or rhythm_book.selected
+
+        user = getattr(request.state, "user", None)
+        owner_fields = {"created_by": user.to_owner_dict()} if user is not None else {}
 
         store = JobStore(job_dir)
         store.create(
@@ -268,12 +290,16 @@ def create_app(
             intro={
                 "enabled": bool(body.intro),
                 "text": body.intro_text or "",
+                "style": normalize_style_prompt(body.intro_style, fallback="")
+                if body.intro_style and body.intro_style.strip()
+                else "",
                 "audio": None,
                 "cost": 0.0,
                 "cost_usd": 0.0,
             },
             worker_finished=False,
             state="queued",
+            **owner_fields,
         )
         store.write_text("poem.txt", body.poem)
         queued_body = body.model_copy(
@@ -346,6 +372,8 @@ def create_app(
             }
             if entry.error:
                 item["error"] = entry.error
+            if entry.created_by:
+                item["created_by"] = entry.created_by
             jobs.append(item)
         return {"jobs": jobs}
 
@@ -399,11 +427,13 @@ def create_app(
         }
 
     @app.get("/api/health")
-    async def get_health():
+    async def get_health(request: Request):
         ffmpeg_ready = bool(shutil.which("ffmpeg"))
         music_ready = Path(music).exists()
         provider_key = bool(config.gemini_api_key)
         status = "ok" if (ffmpeg_ready and music_ready and provider_key) else "degraded"
+        if config.oidc_enabled and getattr(request.state, "user", None) is None:
+            return {"status": status}
         return {
             "ffmpeg": ffmpeg_ready,
             "music_ready": music_ready,
@@ -422,10 +452,23 @@ def create_app(
         media_type = MEDIA_TYPES.get(target.suffix.lower(), "application/octet-stream")
         return FileResponse(target, media_type=media_type)
 
+    app.include_router(build_auth_router(oidc_client, cookie_codec, config))
     app.include_router(controls_router)
 
     @app.get("/", include_in_schema=False)
-    async def get_console_index():
+    async def get_console_index(request: Request):
+        if config.oidc_enabled and getattr(request.state, "user", None) is None:
+            return FileResponse(
+                STATIC_DIR / "login.html",
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+        if config.oidc_enabled:
+            return FileResponse(
+                STATIC_DIR / "index.html",
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
         return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

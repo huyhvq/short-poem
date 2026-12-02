@@ -4,10 +4,8 @@ from __future__ import annotations
 import re
 
 DEFAULT_STYLE = (
-    "calm, warm poetic recitation, unhurried natural pacing, gentle restrained emotion"
-)
-DEFAULT_INTRO_STYLE = (
-    "calm, warm literary narration, smooth natural conversational pacing, intimate tone"
+    "Lyrical Northern Hanoi female voice, deep warm tone, slow deliberate recitation, "
+    "tender and solemn emotion, long pauses between lines, calm studio recording."
 )
 MAX_STYLE_WORDS = 16
 
@@ -26,6 +24,16 @@ _FORBIDDEN_STYLE_PHRASES = re.compile(
 
 _RECITATION_RE = re.compile(r"\b(?:poetic\s+)?recitation\b", re.IGNORECASE)
 _VERSE_RE = re.compile(r"\bpoetry\s+reading\b", re.IGNORECASE)
+
+
+def normalize_style_prompt(
+    style: str | None,
+    *,
+    fallback: str = DEFAULT_STYLE,
+) -> str:
+    """Chuẩn hoá khoảng trắng cho Style người dùng nhập mà giữ nguyên nội dung."""
+    raw = " ".join(str(style or "").strip().split())
+    return raw or fallback
 
 
 def sanitize_style_prompt(
@@ -61,12 +69,14 @@ def sanitize_style_prompt(
 
 def derive_intro_style(poem_style: str | None) -> str:
     """Chuyển Style của Bài thơ sang sắc thái tự sự mượt mà cho Dẫn thơ (0đ, tất định)."""
-    base, _ = sanitize_style_prompt(poem_style, fallback=DEFAULT_STYLE)
+    base = normalize_style_prompt(poem_style, fallback=DEFAULT_STYLE)
     if _RECITATION_RE.search(base):
         derived = _RECITATION_RE.sub("literary narration", base)
     elif _VERSE_RE.search(base):
         derived = _VERSE_RE.sub("literary narration", base)
     else:
         derived = f"{base}, smooth literary narration"
-    cleaned, _ = sanitize_style_prompt(derived, fallback=DEFAULT_INTRO_STYLE)
-    return cleaned
+    return normalize_style_prompt(derived, fallback=DEFAULT_STYLE)
+
+
+DEFAULT_INTRO_STYLE = derive_intro_style(DEFAULT_STYLE)

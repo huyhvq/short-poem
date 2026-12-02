@@ -16,8 +16,13 @@ from . import fakes, tts  # noqa: F401  (đăng ký provider "fake", "gemini")
 from .audio import pcm_to_wav_bytes, stitch_segments_pcm, wav_duration_s
 from .cache import TTSCache, intro_cache_id, take_id
 from .config import Config
-from .constants import derive_intro_style, sanitize_style_prompt
-from .intro import IntroJobError, normalize_intro_for_tts, render_intro
+from .constants import normalize_style_prompt
+from .intro import (
+    IntroJobError,
+    normalize_intro_for_tts,
+    render_intro,
+    resolve_intro_style,
+)
 from .jobstore import (
     JobStore,
     cost_breakdown,
@@ -71,7 +76,7 @@ def build_provider(config: Config, *, fake: bool = False) -> TTSProvider:
         return make_tts("fake")
     name = config.tts_provider
     if name == "gemini":
-        clean_style, _ = sanitize_style_prompt(config.tts_style)
+        clean_style = normalize_style_prompt(config.tts_style)
         return make_tts(
             "gemini",
             api_key=config.gemini_api_key,
@@ -372,23 +377,26 @@ async def _run_intro_stage(
     tts_provider: TTSProvider,
     voice: str,
     style: str | None,
+    intro_style: str | None = None,
     provider_name: str,
     model: str,
     intro_state: dict,
     cache: TTSCache | None = None,
     bypass_cache: bool = False,
 ) -> None:
-    """Sinh Dẫn thơ từ text người dùng đã sửa (dùng narration style & cache theo nội dung)."""
+    """Sinh Dẫn thơ từ text người dùng đã sửa (dùng intro_style hoặc narration suy dẫn & cache theo nội dung)."""
     entries: list[CostLogEntry] = []
     text_value = intro_state["text"]
-    intro_style = derive_intro_style(style)
+    resolved_intro_style = resolve_intro_style(intro_style, style)
     try:
         if not text_value:
             raise IntroJobError(
                 "Dẫn thơ bật nhưng chưa có nội dung; hãy gợi ý hoặc nhập text."
             )
         intro_speech, _ = normalize_intro_for_tts(text_value)
-        cid = intro_cache_id(provider_name, model, voice, intro_style, intro_speech)
+        cid = intro_cache_id(
+            provider_name, model, voice, resolved_intro_style, intro_speech
+        )
         cached_hit = False
         if cache is not None and not bypass_cache:
             cached = cache.get(cid)
@@ -398,7 +406,7 @@ async def _run_intro_stage(
         if not cached_hit:
             try:
                 audio = await render_intro(
-                    tts_provider, text_value, voice=voice, style=intro_style
+                    tts_provider, text_value, voice=voice, style=resolved_intro_style
                 )
             except Exception as exc:  # noqa: BLE001 - ghi cost attempt rồi báo intro lỗi
                 attempts = list(getattr(exc, "attempts", []) or [])
@@ -454,6 +462,7 @@ async def _run_intro_stage(
         intro_payload = {
             "enabled": True,
             "text": text_value,
+            "style": resolved_intro_style,
             "audio": "intro.wav",
             "cached": cached_hit,
             "cost": billed,
@@ -462,7 +471,7 @@ async def _run_intro_stage(
                 "name": provider_name,
                 "model": model,
                 "voice": voice,
-                "style": intro_style,
+                "style": resolved_intro_style,
                 "cached": cached_hit,
                 "request_id": audio.request_id,
             },
@@ -513,6 +522,7 @@ async def run_job(
     concurrency: int = 2,
     intro_enabled: bool = False,
     intro_text: str | None = None,
+    intro_style: str | None = None,
     rhythm=None,
     respell_map: Mapping[str, str] | None = None,
     apply_global_respell: bool = True,
@@ -525,7 +535,7 @@ async def run_job(
     job_dir = Path(job_dir)
     store = JobStore(job_dir)
     run_nonce = run_nonce or secrets.token_hex(8)
-    clean_style, style_warnings = sanitize_style_prompt(style)
+    clean_style = normalize_style_prompt(style)
 
     # Rerun cùng job_dir giữ created_at nhưng reset manifest của lần render mới.
     existing = store.read() if store.exists else None
@@ -576,7 +586,7 @@ async def run_job(
         store.update(fail_normalize)
         raise
 
-    warnings = list(dict.fromkeys([*style_warnings, *norm.warnings]))
+    warnings = list(dict.fromkeys(norm.warnings))
     if override_warn:
         warnings.append(override_warn)
 
@@ -620,6 +630,7 @@ async def run_job(
             tts_provider=provider,
             voice=voice,
             style=clean_style,
+            intro_style=intro_style,
             provider_name=provider_name,
             model=model,
             intro_state=intro_state,

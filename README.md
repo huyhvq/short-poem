@@ -160,6 +160,16 @@ curl -sX POST localhost:8000/api/jobs/job-<id>/intro/retry -H 'content-type: app
 
 Các endpoint còn lại: `GET /api/jobs` (Render gần đây), `GET /api/presets`, `GET /api/health`, `GET /api/jobs/{id}/files/{filename}`. Render chạy worker nền + SSE; append Take/select/retry Dẫn thơ trả manifest đồng bộ và trả 409 nếu Job đang render. Quyết định API ghi ở `docs/adr/0010-api-controls.md`.
 
+### Đăng nhập Pocket ID (tuỳ chọn)
+
+Mặc định Console chạy local không yêu cầu đăng nhập. Khi triển khai sau HTTPS reverse proxy và muốn xác thực passkey qua [Pocket ID](https://github.com/pocket-id/pocket-id):
+
+1. Tạo OIDC Client trong Pocket ID với Callback URL `https://<domain>/auth/callback` (hỗ trợ cả Confidential Client và Public Client PKCE).
+2. Điền các biến `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` (nếu có), `OIDC_SESSION_SECRET`, và `APP_BASE_URL` trong `.env`.
+3. Chạy `pipeline.api --host 0.0.0.0 --port 8000` sau reverse proxy TLS (mặc định đã bật `--proxy-headers`; chỉnh `--forwarded-allow-ips` hoặc `FORWARDED_ALLOW_IPS` nếu proxy ở host/container khác).
+
+Khi bật `OIDC_ISSUER_URL`, `GET /` hiện màn hình đăng nhập Pocket ID, mọi `/api/*` (trừ `/api/health` trả `{status}` tối giản) trả `401` nếu chưa có cookie session, và mỗi **Job** mới ghi thêm `created_by` vào `manifest.json`.
+
 ### wslc (tuỳ chọn trên WSL)
 
 `wslc` (WSL Containers) dùng cú pháp Docker nhưng **chưa hỗ trợ Compose**; nếu dùng thì chạy trực tiếp:

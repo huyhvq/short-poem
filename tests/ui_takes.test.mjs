@@ -983,3 +983,37 @@ test("renderTakesPanel wires intro/outro padding inputs, syncs presets, and disa
     "4"
   );
 });
+
+test("formatRecentEntry and renderRecentPanel display created_by owner when present", () => {
+  const formatted = formatRecentEntry({
+    job_id: "job-owner-1",
+    title: "Tây Tiến",
+    state: "done",
+    cost_usd: 0.02,
+    created_at: "2026-12-02T10:00:00Z",
+    created_by: { sub: "u1", name: "Lan Anh", email: "lananh@example.com" },
+  });
+  assert.deepEqual(formatted.createdBy, {
+    sub: "u1",
+    name: "Lan Anh",
+    email: "lananh@example.com",
+  });
+
+  const doc = createMockDocument();
+  const container = doc.createElement("div");
+  renderRecentPanel(container, {
+    jobs: [
+      {
+        job_id: "job-owner-1",
+        title: "Tây Tiến",
+        state: "done",
+        cost_usd: 0.02,
+        created_at: "2026-12-02T10:00:00Z",
+        created_by: { sub: "u1", name: "Lan Anh", email: "lananh@example.com" },
+      },
+    ],
+  });
+  const ownerEl = findOne(container, (el) => el.className === "recent-owner");
+  assert.ok(ownerEl);
+  assert.equal(ownerEl.textContent, "Lan Anh");
+});

@@ -86,6 +86,7 @@ class TextResult:
     request_id: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
     attempts: list[AttemptRecord] = field(default_factory=list)
+    intro_style: str = ""
 
 
 @dataclass
