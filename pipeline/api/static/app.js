@@ -63,6 +63,7 @@ const state = {
   speechText: "",
   normalizedSpeechText: "",
   speechTextEdited: false,
+  mixPaddingEdited: false,
   lastPreview: null,
   recentQuery: "",
   recentStateFilter: "",
@@ -100,6 +101,9 @@ const el = {
   rhythmSuggestStatus: document.getElementById("rhythm-suggest-status"),
   markupGuideBody: document.getElementById("markup-guide-body"),
   mixPresetSelect: document.getElementById("mix-preset-select"),
+  introDelayInput: document.getElementById("intro-delay-input"),
+  outroTailInput: document.getElementById("outro-tail-input"),
+  mixPaddingHint: document.getElementById("mix-padding-hint"),
   musicSelect: document.getElementById("music-select"),
   musicPreviewBtn: document.getElementById("music-preview-btn"),
   musicUploadBtn: document.getElementById("music-upload-btn"),
@@ -199,6 +203,14 @@ function readFormValues() {
     emphasis: state.emphasis,
     mix_preset: el.mixPresetSelect.value,
     music: el.musicSelect && el.musicSelect.value ? el.musicSelect.value : null,
+    introDelaySec:
+      el.introDelayInput && !el.introDelayInput.disabled
+        ? el.introDelayInput.value
+        : null,
+    outroTailSec:
+      el.outroTailInput && !el.outroTailInput.disabled
+        ? el.outroTailInput.value
+        : null,
     takes: Number(el.takesInput.value || 3),
     bypassCache: Boolean(el.bypassCache && el.bypassCache.checked),
     introEnabled: el.introEnabled.checked,
@@ -349,6 +361,42 @@ function syncMusicActionButtons() {
   if (el.musicDeleteBtn) el.musicDeleteBtn.disabled = !track || Boolean(track.is_default);
 }
 
+function getMixPresetMeta(name) {
+  const list = state.presets?.mix?.presets || [];
+  return list.find((m) => m.name === name) || null;
+}
+
+function syncMixPaddingInputs({ force = false, introValue = null, outroValue = null } = {}) {
+  if (!el.introDelayInput || !el.outroTailInput) return;
+  const meta = getMixPresetMeta(el.mixPresetSelect?.value);
+  const isDry = Boolean(meta && meta.music_db === null);
+  el.introDelayInput.disabled = isDry;
+  el.outroTailInput.disabled = isDry;
+
+  if (introValue !== null && introValue !== undefined && Number.isFinite(Number(introValue))) {
+    el.introDelayInput.value = String(isDry ? 0 : Number(introValue));
+  } else if (force || !state.mixPaddingEdited || isDry) {
+    const defIntro = meta?.intro_delay_sec ?? (isDry ? 0 : 2);
+    el.introDelayInput.value = String(defIntro);
+  }
+
+  if (outroValue !== null && outroValue !== undefined && Number.isFinite(Number(outroValue))) {
+    el.outroTailInput.value = String(isDry ? 0 : Number(outroValue));
+  } else if (force || !state.mixPaddingEdited || isDry) {
+    const defOutro = meta?.outro_tail_sec ?? (isDry ? 0 : 4);
+    el.outroTailInput.value = String(defOutro);
+  }
+
+  if (isDry) {
+    state.mixPaddingEdited = false;
+  }
+  if (el.mixPaddingHint) {
+    el.mixPaddingHint.textContent = isDry
+      ? "Preset khô (không nhạc nền) luôn đặt Intro/Outro nhạc = 0s."
+      : "Nhạc solo trước/sau giọng đọc; preset khô tự đặt 0s.";
+  }
+}
+
 function renderMergedRespellChips() {
   if (!el.respellMergedList) return;
   const parsed = readJobRespellParsed();
@@ -415,6 +463,7 @@ function renderPresets(presets) {
     presets?.mix?.selected || "",
     (m) => ({ value: m.name, label: m.label ? `${m.label} (${m.name})` : m.name }),
   );
+  syncMixPaddingInputs({ force: true });
 
   const takesMax = Number(presets?.takes?.max);
   const takesDefault = Number(presets?.takes?.default);
@@ -1107,6 +1156,11 @@ function setActiveJob(job) {
   ) {
     el.mixPresetSelect.value = job.mix_preset;
   }
+  syncMixPaddingInputs({
+    force: true,
+    introValue: job?.intro_delay_sec,
+    outroValue: job?.outro_tail_sec,
+  });
   if (job?.music && el.musicSelect) {
     renderMusicControls(state.musicTracks, job.music);
   }
@@ -1231,6 +1285,11 @@ function hydrateFormFromJob(job, poemText) {
   ) {
     el.mixPresetSelect.value = job.mix_preset;
   }
+  syncMixPaddingInputs({
+    force: true,
+    introValue: job.intro_delay_sec,
+    outroValue: job.outro_tail_sec,
+  });
   if (job.music) {
     renderMusicControls(state.musicTracks, job.music);
   }
@@ -1645,7 +1704,18 @@ async function handleSaveVoice() {
   }
 }
 
-async function handleSelectTake(takeIndex, mixPreset, musicPath) {
+function buildMixActionBody(extra, padding) {
+  const body = { ...extra };
+  if (padding && Number.isFinite(padding.intro_delay_sec)) {
+    body.intro_delay_sec = padding.intro_delay_sec;
+  }
+  if (padding && Number.isFinite(padding.outro_tail_sec)) {
+    body.outro_tail_sec = padding.outro_tail_sec;
+  }
+  return body;
+}
+
+async function handleSelectTake(takeIndex, mixPreset, musicPath, padding = null) {
   if (!state.activeJobId || state.busy) return;
   const chosenPreset =
     mixPreset || state.activeJob?.mix_preset || el.mixPresetSelect.value || null;
@@ -1658,11 +1728,17 @@ async function handleSelectTake(takeIndex, mixPreset, musicPath) {
   showFormError("");
   setBusy(true);
   try {
-    const res = await selectTake(state.activeJobId, {
-      take_index: takeIndex,
-      mix_preset: chosenPreset,
-      music: musicPath || null,
-    });
+    const res = await selectTake(
+      state.activeJobId,
+      buildMixActionBody(
+        {
+          take_index: takeIndex,
+          mix_preset: chosenPreset,
+          music: musicPath || null,
+        },
+        padding,
+      ),
+    );
     if (res?.job) setActiveJob(res.job);
     await refreshRecentJobs();
   } catch (err) {
@@ -1673,7 +1749,7 @@ async function handleSelectTake(takeIndex, mixPreset, musicPath) {
   }
 }
 
-async function handleRemix(mixPreset, musicPath) {
+async function handleRemix(mixPreset, musicPath, padding = null) {
   if (!state.activeJobId || state.busy) return;
   const chosenPreset = mixPreset || el.mixPresetSelect.value || null;
   if (mixPreset && el.mixPresetSelect.value !== mixPreset) {
@@ -1682,10 +1758,16 @@ async function handleRemix(mixPreset, musicPath) {
   showFormError("");
   setBusy(true);
   try {
-    const res = await remixJob(state.activeJobId, {
-      mix_preset: chosenPreset,
-      music: musicPath || null,
-    });
+    const res = await remixJob(
+      state.activeJobId,
+      buildMixActionBody(
+        {
+          mix_preset: chosenPreset,
+          music: musicPath || null,
+        },
+        padding,
+      ),
+    );
     if (res?.job) setActiveJob(res.job);
     await refreshRecentJobs();
   } catch (err) {
@@ -1877,6 +1959,13 @@ async function init() {
   el.auditionVoiceBtn?.addEventListener("click", handleAuditionVoice);
   el.saveVoiceBtn?.addEventListener("click", handleSaveVoice);
   el.musicSelect?.addEventListener("change", syncMusicActionButtons);
+  el.mixPresetSelect?.addEventListener("change", () => syncMixPaddingInputs({ force: false }));
+  el.introDelayInput?.addEventListener("input", () => {
+    state.mixPaddingEdited = true;
+  });
+  el.outroTailInput?.addEventListener("input", () => {
+    state.mixPaddingEdited = true;
+  });
   el.musicPreviewBtn?.addEventListener("click", handleMusicPreview);
   el.musicUploadBtn?.addEventListener("click", () => el.musicUploadInput?.click());
   el.musicUploadInput?.addEventListener("change", handleMusicUpload);

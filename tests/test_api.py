@@ -252,6 +252,10 @@ def test_jobs_list_and_unknown_job(tmp_path):
         {"poem": "Một dòng <pause 1s> dài"},
         {"poem": "Một dòng hai", "speech_text": "Một dòng <whisper> hai"},
         {"poem": "Một dòng hai", "intro": True, "intro_text": "Dẫn <unknown tag> thơ"},
+        {"poem": "Một dòng hai", "intro_delay_sec": -0.5},
+        {"poem": "Một dòng hai", "intro_delay_sec": 61.0},
+        {"poem": "Một dòng hai", "outro_tail_sec": -1.0},
+        {"poem": "Một dòng hai", "outro_tail_sec": 61.0},
     ],
 )
 def test_invalid_render_requests_are_400(tmp_path, payload):
@@ -279,6 +283,16 @@ def test_presets_and_health_shape(tmp_path):
         assert data["mix"]["selected"] == "san_khau"
         mix_names = {item["name"] for item in data["mix"]["presets"]}
         assert {"san_khau", "tho_am", "thien_tram", "san_khau_kho"} <= mix_names
+        san_khau = next(
+            item for item in data["mix"]["presets"] if item["name"] == "san_khau"
+        )
+        san_khau_kho = next(
+            item for item in data["mix"]["presets"] if item["name"] == "san_khau_kho"
+        )
+        assert san_khau["intro_delay_sec"] == 2.0
+        assert san_khau["outro_tail_sec"] == 4.0
+        assert san_khau_kho["intro_delay_sec"] == 0.0
+        assert san_khau_kho["outro_tail_sec"] == 0.0
         assert "voices" in data and "selected" in data["voices"]
         assert set(data["capabilities"]) == {"tts", "asr", "text"}
         assert data["capabilities"]["tts"]["supports_angle_tags"] is True
@@ -314,3 +328,24 @@ def test_files_endpoint_serves_audio_and_rejects_traversal(tmp_path):
         assert traversal.status_code == 400
         nested = client.get(f"/api/jobs/{job_id}/files/sub%2F..%2Fx")
         assert nested.status_code == 400
+
+
+@requires_ffmpeg
+def test_render_applies_intro_delay_and_outro_tail_overrides(tmp_path):
+    with _client(tmp_path) as client:
+        job_id = _start_render(
+            client,
+            mix_preset="san_khau_kho",
+            intro_delay_sec=1.0,
+            outro_tail_sec=1.5,
+        )
+        manifest = _wait_finished(client, job_id)
+
+        assert manifest["state"] == "done"
+        assert manifest["intro_delay_sec"] == 1.0
+        assert manifest["outro_tail_sec"] == 1.5
+        assert manifest["final"]["intro_delay_sec"] == 1.0
+        assert manifest["final"]["outro_tail_sec"] == 1.5
+        assert manifest["final"]["outro_fade_out_sec"] == pytest.approx(0.9, abs=0.01)
+        take_dur = manifest["takes"][0]["duration_s"]
+        assert manifest["final"]["duration_s"] == pytest.approx(take_dur + 2.5, abs=0.2)

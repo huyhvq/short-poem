@@ -291,6 +291,46 @@ def test_select_unknown_mix_preset_is_400(make_client):
 
 
 @requires_ffmpeg
+def test_remix_and_select_accept_and_preserve_intro_outro_padding(make_client):
+    with make_client() as (client, tts, _, _):
+        job = _render(client)
+        calls_before = len(tts.calls)
+
+        bad = client.post(
+            f"/api/jobs/{job['job_id']}/mix",
+            json={"mix_preset": "san_khau_kho", "intro_delay_sec": -0.5},
+        )
+        assert bad.status_code == 400
+
+        remix = client.post(
+            f"/api/jobs/{job['job_id']}/mix",
+            json={
+                "mix_preset": "san_khau_kho",
+                "intro_delay_sec": 1.0,
+                "outro_tail_sec": 2.0,
+            },
+        )
+        assert remix.status_code == 200, remix.text
+        remixed = remix.json()["job"]
+        assert remixed["intro_delay_sec"] == 1.0
+        assert remixed["outro_tail_sec"] == 2.0
+        assert remixed["final"]["outro_fade_out_sec"] == pytest.approx(1.2, abs=0.01)
+        take_dur = remixed["takes"][0]["duration_s"]
+        assert remixed["final"]["duration_s"] == pytest.approx(take_dur + 3.0, abs=0.2)
+
+        # Selecting a take without changing preset preserves the custom padding
+        sel = client.post(
+            f"/api/jobs/{job['job_id']}/select",
+            json={"take_index": 1},
+        )
+        assert sel.status_code == 200, sel.text
+        selected = sel.json()["job"]
+        assert selected["intro_delay_sec"] == 1.0
+        assert selected["outro_tail_sec"] == 2.0
+        assert len(tts.calls) == calls_before
+
+
+@requires_ffmpeg
 def test_retry_intro_rerenders_only_intro_and_resumes_mix(make_client, tmp_path):
     with make_client() as (client, tts, _, _):
         job = _render(

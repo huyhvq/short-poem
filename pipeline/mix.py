@@ -7,6 +7,7 @@ MP3 320 kbps; PCM canonical 24 kHz mono của **Take** vẫn là nguồn (ADR-00
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shutil
 import subprocess
@@ -37,6 +38,9 @@ from .jobstore import (
 from .loudness import LoudnessMeasurement, measure_ebur128
 
 DEFAULT_MIX_PATH = REPO_ROOT / "presets" / "mix.yaml"
+DEFAULT_INTRO_DELAY_SEC = 2.0
+DEFAULT_OUTRO_TAIL_SEC = 4.0
+MAX_PADDING_SEC = 60.0
 
 
 class MixPresetError(ValueError):
@@ -45,6 +49,44 @@ class MixPresetError(ValueError):
 
 class MixError(RuntimeError):
     """Không thể mix **Final** (thiếu Take, thiếu nhạc, ffmpeg lỗi)."""
+
+
+def validate_padding_sec(value: Any, name: str) -> float:
+    """Kiểm tra `intro_delay_sec` / `outro_tail_sec`: hữu hạn và nằm trong [0.0, 60.0]."""
+    if isinstance(value, bool):
+        raise MixPresetError(f"`{name}` phải là số thực, nhận {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise MixPresetError(f"`{name}` không hợp lệ: {value!r}") from exc
+    if not math.isfinite(num) or num < 0.0 or num > MAX_PADDING_SEC:
+        raise MixPresetError(
+            f"`{name}` phải là số hữu hạn trong khoảng [0.0, {MAX_PADDING_SEC:g}], nhận {value!r}"
+        )
+    return num
+
+
+def compute_outro_fade_out_sec(outro_tail_sec: float) -> float:
+    """Tính `outro_fade_out_sec` dẫn xuất từ `outro_tail_sec`."""
+    return min(2.5, outro_tail_sec * 0.6) if outro_tail_sec > 0.0 else 0.0
+
+
+def resolve_mix_padding(
+    preset: MixPreset,
+    *,
+    intro_delay_sec: float | None = None,
+    outro_tail_sec: float | None = None,
+) -> tuple[float, float, float]:
+    """Trả `(intro_delay_sec, outro_tail_sec, outro_fade_out_sec)` đã validate."""
+    delay_s = validate_padding_sec(
+        preset.intro_delay_sec if intro_delay_sec is None else intro_delay_sec,
+        "intro_delay_sec",
+    )
+    outro_s = validate_padding_sec(
+        preset.outro_tail_sec if outro_tail_sec is None else outro_tail_sec,
+        "outro_tail_sec",
+    )
+    return delay_s, outro_s, compute_outro_fade_out_sec(outro_s)
 
 
 def _require(data: Mapping[str, Any], key: str, where: str) -> Any:
@@ -118,6 +160,8 @@ class MixPreset:
     limiter_ceiling_db: float
     fade_out_s: float
     export: ExportSettings
+    intro_delay_sec: float = 0.0
+    outro_tail_sec: float = 0.0
 
     @classmethod
     def from_dict(
@@ -151,6 +195,16 @@ class MixPreset:
                 predelay_ms=predelay_ms,
                 damping_hz=damping_hz,
             )
+        intro_raw = data.get("intro_delay_sec")
+        outro_raw = data.get("outro_tail_sec")
+        default_intro = DEFAULT_INTRO_DELAY_SEC if music_db is not None else 0.0
+        default_outro = DEFAULT_OUTRO_TAIL_SEC if music_db is not None else 0.0
+        intro_delay_sec = validate_padding_sec(
+            default_intro if intro_raw is None else intro_raw, "intro_delay_sec"
+        )
+        outro_tail_sec = validate_padding_sec(
+            default_outro if outro_raw is None else outro_raw, "outro_tail_sec"
+        )
         return cls(
             name=name,
             label=str(data.get("label") or name),
@@ -179,6 +233,8 @@ class MixPreset:
             limiter_ceiling_db=_number(data, "limiter_ceiling_db", where),
             fade_out_s=_number(data, "fade_out_s", where),
             export=export,
+            intro_delay_sec=intro_delay_sec,
+            outro_tail_sec=outro_tail_sec,
         )
 
 
@@ -304,14 +360,19 @@ def synthesize_room_ir(
 
 
 def build_filter_complex(
-    preset: MixPreset, *, voice_duration_s: float, has_music: bool
+    preset: MixPreset,
+    *,
+    voice_duration_s: float,
+    has_music: bool,
+    intro_delay_sec: float | None = None,
+    outro_tail_sec: float | None = None,
 ) -> str:
     """Dựng `-filter_complex` cho Final mix.
 
     highpass voice → voice loudnorm → resample về export rate → asplit
-    → room reverb (`afir`, chỉ trên voice) → music volume/fade
-    → sidechaincompress (music là main, voice là sidechain) → amix normalize=0
-    → master loudnorm → limiter → fade out.
+    → room reverb (`afir`, chỉ trên voice) → delay/pad timeline [intro, main, outro]
+    → music loop/volume/fade → sidechaincompress (music là main, voice là sidechain)
+    → amix normalize=0 → master loudnorm → limiter → fade out.
     """
     if voice_duration_s <= 0:
         raise ValueError("voice_duration_s phải > 0")
@@ -321,7 +382,18 @@ def build_filter_complex(
             "không thể mix với music."
         )
 
-    dur = _num(voice_duration_s)
+    delay_s, outro_s, outro_fade_s = resolve_mix_padding(
+        preset, intro_delay_sec=intro_delay_sec, outro_tail_sec=outro_tail_sec
+    )
+    total_dur_s = delay_s + float(voice_duration_s) + outro_s
+    total_dur = _num(total_dur_s)
+    delay_ms = int(round(delay_s * 1000.0))
+    needs_pad_or_delay = delay_ms > 0 or outro_s > 0.0
+    delay_filter = f"adelay={delay_ms}:all=1," if delay_ms > 0 else ""
+
+    def _pad_and_delay(src_label: str, dst_label: str) -> str:
+        return f"[{src_label}]{delay_filter}apad,asetpts=N/SR/TB,atrim=0:{total_dur}[{dst_label}]"
+
     rate = preset.export.sample_rate
     layout = _channel_layout(preset.export.channels)
     has_reverb = preset.reverb is not None
@@ -338,36 +410,63 @@ def build_filter_complex(
     chain: list[str] = []
     voice_outputs: list[str] = []
     if has_music:
-        voice_outputs.append("[v_sc]")
+        voice_outputs.append("[v_sc_raw]")
     if has_reverb:
         voice_outputs.extend(["[v_dry]", "[v_wet_in]"])
     else:
-        voice_outputs.append("[voice]")
+        voice_outputs.append("[v_raw]" if needs_pad_or_delay else "[voice]")
 
     if len(voice_outputs) == 1:
         chain.append(f"{voice_prep}{voice_outputs[0]}")
     else:
         chain.append(f"{voice_prep},asplit={len(voice_outputs)}{''.join(voice_outputs)}")
 
+    if has_music:
+        chain.append(_pad_and_delay("v_sc_raw", "v_sc"))
+
     if has_reverb:
         reverb = preset.reverb
         ir_idx = 2 if has_music else 1
+        if outro_s > 0.0:
+            wet_dur = _num(float(voice_duration_s) + outro_s)
+            chain.append(
+                f"[v_wet_in]apad,asetpts=N/SR/TB,atrim=0:{wet_dur}[v_wet_pad]"
+            )
+            wet_in = "[v_wet_pad]"
+        else:
+            wet_in = "[v_wet_in]"
         chain.append(
-            f"[v_wet_in][{ir_idx}:a]afir=irnorm=2,volume={_num(reverb.wet_db)}dB[v_wet]"
+            f"{wet_in}[{ir_idx}:a]afir=irnorm=2,volume={_num(reverb.wet_db)}dB[v_wet]"
         )
-        chain.append("[v_dry][v_wet]amix=inputs=2:duration=first:normalize=0[voice]")
+        reverb_mix_dur = "longest" if outro_s > 0.0 else "first"
+        if needs_pad_or_delay:
+            chain.append(
+                f"[v_dry][v_wet]amix=inputs=2:duration={reverb_mix_dur}:normalize=0[v_raw]"
+            )
+            chain.append(_pad_and_delay("v_raw", "voice"))
+        else:
+            chain.append(
+                f"[v_dry][v_wet]amix=inputs=2:duration={reverb_mix_dur}:normalize=0[voice]"
+            )
+    elif needs_pad_or_delay:
+        chain.append(_pad_and_delay("v_raw", "voice"))
 
     current = "voice"
     if has_music:
-        music_fade_start = _fade_start(voice_duration_s, preset.music_fade_out_s)
+        fade_in_s = (
+            min(preset.music_fade_in_s, delay_s)
+            if delay_s > 0.0
+            else preset.music_fade_in_s
+        )
+        fade_in_part = (
+            f"afade=t=in:st=0:d={_num(fade_in_s)}," if fade_in_s > 0.0 else ""
+        )
         chain.append(
             (
                 f"[1:a]aresample={rate},aformat=channel_layouts={layout},"
                 f"volume={_num(preset.music_db)}dB,"
-                f"afade=t=in:st=0:d={_num(preset.music_fade_in_s)},"
-                f"apad,atrim=0:{dur},asetpts=N/SR/TB,"
-                f"afade=t=out:st={_num(music_fade_start)}"
-                f":d={_num(preset.music_fade_out_s)}[music]"
+                f"{fade_in_part}"
+                f"apad,asetpts=N/SR/TB,atrim=0:{total_dur}[music]"
             )
         )
         duck = preset.ducking
@@ -383,7 +482,7 @@ def build_filter_complex(
         chain.append(
             (
                 f"[ducked][voice]amix=inputs=2:duration=longest:normalize=0,"
-                f"atrim=0:{dur},asetpts=N/SR/TB[mixed]"
+                f"asetpts=N/SR/TB,atrim=0:{total_dur}[mixed]"
             )
         )
         current = "mixed"
@@ -393,15 +492,22 @@ def build_filter_complex(
     )
 
     limit = 10 ** (preset.limiter_ceiling_db / 20.0)
-    chain.append(f"[master]alimiter=limit={limit:.6f}:level=false[limited]")
-
-    fade_start = _fade_start(voice_duration_s, preset.fade_out_s)
-    chain.append(
-        (
-            f"[limited]afade=t=out:st={_num(fade_start)}"
-            f":d={_num(preset.fade_out_s)}[final]"
-        )
+    fade_out_s = (
+        outro_fade_s
+        if has_music
+        else (outro_fade_s if outro_s > 0.0 else preset.fade_out_s)
     )
+    if fade_out_s > 0.0:
+        chain.append(f"[master]alimiter=limit={limit:.6f}:level=false[limited]")
+        fade_start = _fade_start(total_dur_s, fade_out_s)
+        chain.append(
+            (
+                f"[limited]afade=t=out:st={_num(fade_start)}"
+                f":d={_num(fade_out_s)}[final]"
+            )
+        )
+    else:
+        chain.append(f"[master]alimiter=limit={limit:.6f}:level=false[final]")
     return ";".join(chain)
 
 
@@ -558,6 +664,9 @@ def _render_final(
     duration_s: float,
     music: Path | None,
     take_index: int,
+    intro_delay_sec: float,
+    outro_tail_sec: float,
+    outro_fade_out_sec: float,
     ffmpeg: str,
 ) -> dict[str, Any]:
     export = preset.export
@@ -573,14 +682,24 @@ def _render_final(
         if music is None and _is_digital_silence(voice_pcm):
             # alimiter sau loudnorm tạo noise trên input toàn số 0; im lặng thì
             # không có gì để mix, xuất im lặng đúng định dạng.
-            _write_silent_final(tmp_wav, tmp_mp3, export, duration_s, ffmpeg)
+            _write_silent_final(
+                tmp_wav,
+                tmp_mp3,
+                export,
+                duration_s + intro_delay_sec + outro_tail_sec,
+                ffmpeg,
+            )
         else:
             graph = build_filter_complex(
-                preset, voice_duration_s=duration_s, has_music=music is not None
+                preset,
+                voice_duration_s=duration_s,
+                has_music=music is not None,
+                intro_delay_sec=intro_delay_sec,
+                outro_tail_sec=outro_tail_sec,
             )
             args = ["-i", str(tmp_voice)]
             if music is not None:
-                args += ["-i", str(music)]
+                args += ["-stream_loop", "-1", "-i", str(music)]
             if tmp_ir is not None and preset.reverb is not None:
                 tmp_ir.write_bytes(synthesize_room_ir(preset.reverb, export))
                 args += ["-i", str(tmp_ir)]
@@ -622,6 +741,9 @@ def _render_final(
         "preset": preset.name,
         "take_index": int(take_index),
         "music": str(music) if music is not None else None,
+        "intro_delay_sec": intro_delay_sec,
+        "outro_tail_sec": outro_tail_sec,
+        "outro_fade_out_sec": outro_fade_out_sec,
         # Reverb/limiter có thể nhả thêm đuôi sau `atrim`; báo độ dài file thật.
         "duration_s": round(final_duration, 3),
         "sample_rate": export.sample_rate,
@@ -638,6 +760,8 @@ def mix_job(
     preset_path: Path | str | None = None,
     music_path: Path | str | None = None,
     take_index: int | None = None,
+    intro_delay_sec: float | None = None,
+    outro_tail_sec: float | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> dict:
     """Mix **Take** đã chọn (+ **Dẫn thơ**) thành **Final** WAV/MP3.
@@ -657,6 +781,11 @@ def mix_job(
 
     try:
         resolved = _resolve_preset(preset, preset_path)
+        delay_s, outro_s, outro_fade_s = resolve_mix_padding(
+            resolved,
+            intro_delay_sec=intro_delay_sec,
+            outro_tail_sec=outro_tail_sec,
+        )
         executable = shutil.which(ffmpeg) or (
             ffmpeg if Path(ffmpeg).exists() else ""
         )
@@ -689,6 +818,9 @@ def mix_job(
             duration_s=duration,
             music=music,
             take_index=int(take["index"]),
+            intro_delay_sec=delay_s,
+            outro_tail_sec=outro_s,
+            outro_fade_out_sec=outro_fade_s,
             ffmpeg=executable,
         )
     except Exception as exc:
@@ -706,6 +838,8 @@ def mix_job(
 
     def finish_mix(current: dict) -> dict:
         current["final"] = payload
+        current["intro_delay_sec"] = delay_s
+        current["outro_tail_sec"] = outro_s
         current["errors"] = [
             error
             for error in current.get("errors", [])
@@ -729,6 +863,18 @@ def main(argv: list[str] | None = None) -> int:
         "--music", default=None, help="file nhạc nền (mặc định MUSIC_PATH)"
     )
     parser.add_argument("--take", type=int, default=None, help="Take index (0-based)")
+    parser.add_argument(
+        "--intro-delay",
+        type=float,
+        default=None,
+        help="Thời lượng nhạc nền solo trước khi vào giọng (giây, mặc định theo preset)",
+    )
+    parser.add_argument(
+        "--outro-tail",
+        type=float,
+        default=None,
+        help="Thời lượng nhạc nền solo sau khi đọc xong trước khi hết file (giây, mặc định theo preset)",
+    )
     parser.add_argument("--ffmpeg", default="ffmpeg", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -739,6 +885,8 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset,
             music_path=args.music or config.music_path,
             take_index=args.take,
+            intro_delay_sec=args.intro_delay,
+            outro_tail_sec=args.outro_tail,
             ffmpeg=args.ffmpeg,
         )
     except (MixError, MixPresetError, KeyError, FileNotFoundError, ValueError) as exc:

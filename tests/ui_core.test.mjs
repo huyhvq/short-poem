@@ -361,3 +361,39 @@ test("DEFAULT_STYLE omits long pauses between lines and buildRenderPayload sets 
   assert.equal(resBypass.ok, true);
   assert.equal(resBypass.payload.bypass_cache, true);
 });
+
+test("buildRenderPayload validates and includes intro_delay_sec and outro_tail_sec", () => {
+  const badIntro = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 1,
+    introDelaySec: -0.5,
+    outroTailSec: 4,
+  });
+  assert.equal(badIntro.ok, false);
+
+  const badOutro = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 1,
+    introDelaySec: 2,
+    outroTailSec: 65,
+  });
+  assert.equal(badOutro.ok, false);
+
+  const valid = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 1,
+    introDelaySec: "1.5",
+    outroTailSec: "3.0",
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.payload.intro_delay_sec, 1.5);
+  assert.equal(valid.payload.outro_tail_sec, 3.0);
+
+  const omitted = buildRenderPayload({
+    poem: "Dòng một\nDòng hai",
+    takes: 1,
+  });
+  assert.equal(omitted.ok, true);
+  assert.equal(omitted.payload.intro_delay_sec, null);
+  assert.equal(omitted.payload.outro_tail_sec, null);
+});

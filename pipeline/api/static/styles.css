@@ -1494,13 +1494,18 @@ input[type="checkbox"] {
   font-size: 12px;
 }
 
-.takes-count-input {
+.takes-count-input,
+.takes-padding-input {
   width: 48px !important;
   height: 28px !important;
   padding: 3px 6px !important;
   font-family: var(--mono) !important;
   font-size: 12px !important;
   text-align: center;
+}
+
+.takes-padding-input {
+  width: 56px !important;
 }
 
 .takes-force-asr {

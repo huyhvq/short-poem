@@ -82,10 +82,37 @@ def test_mix_book_has_four_presets_and_export_settings():
     dry = book.get("san_khau_kho")
     assert dry.music_db is None
     assert dry.reverb is None
+    assert dry.intro_delay_sec == 0.0
+    assert dry.outro_tail_sec == 0.0
     for name in ("san_khau", "tho_am", "thien_tram"):
         preset = book.get(name)
         assert preset.music_db is not None
         assert preset.reverb is not None
+        assert preset.intro_delay_sec == 2.0
+        assert preset.outro_tail_sec == 4.0
+
+
+@pytest.mark.parametrize(
+    "field_name,bad_value",
+    [
+        ("intro_delay_sec", -0.1),
+        ("intro_delay_sec", 60.1),
+        ("intro_delay_sec", float("nan")),
+        ("intro_delay_sec", float("inf")),
+        ("outro_tail_sec", -1.0),
+        ("outro_tail_sec", 61.0),
+        ("outro_tail_sec", float("nan")),
+    ],
+)
+def test_loader_rejects_invalid_intro_outro_bounds(field_name, bad_value):
+    book = load_mix_book()
+    data = yaml.safe_load(DEFAULT_MIX_PATH.read_text(encoding="utf-8"))["presets"][
+        "san_khau"
+    ]
+    data[field_name] = bad_value
+
+    with pytest.raises(MixPresetError, match=field_name):
+        MixPreset.from_dict("san_khau", data, export=book.export)
 
 
 def test_build_filter_complex_follows_spec_order_and_uses_preset_params():
@@ -93,7 +120,7 @@ def test_build_filter_complex_follows_spec_order_and_uses_preset_params():
 
     graph = build_filter_complex(preset, voice_duration_s=10.0, has_music=True)
 
-    assert "asplit=3[v_sc][v_dry][v_wet_in]" in graph
+    assert "asplit=3" in graph
     assert "aecho" not in graph
     assert graph.index("highpass") < graph.index("loudnorm")
     assert graph.index("loudnorm") < graph.index("asplit=3")
@@ -109,8 +136,27 @@ def test_build_filter_complex_follows_spec_order_and_uses_preset_params():
     assert "normalize=0" in graph
     assert "threshold=0.05" in graph
     assert "limit=0.891251" in graph
-    assert "atrim=0:10" in graph
-    assert "afade=t=out:st=7.5:d=2.5" in graph
+    assert "atrim=0:16" in graph
+    assert "afade=t=in:st=0:d=1.5" in graph
+    assert "afade=t=out:st=13.6:d=2.4" in graph
+    assert graph.count("afade=t=out") == 1
+    assert graph.endswith("[final]")
+
+
+def test_build_filter_complex_clamps_music_fade_in_and_zero_outro_disables_fade():
+    preset = load_mix_preset("thien_tram")  # music_fade_in_s = 3.0
+
+    graph = build_filter_complex(
+        preset,
+        voice_duration_s=8.0,
+        has_music=True,
+        intro_delay_sec=1.5,
+        outro_tail_sec=0.0,
+    )
+
+    assert "afade=t=in:st=0:d=1.5" in graph
+    assert "afade=t=out" not in graph
+    assert "atrim=0:9.5" in graph
     assert graph.endswith("[final]")
 
 
@@ -308,7 +354,13 @@ def test_music_ducks_under_voice_then_returns(tmp_path):
         ),
     )
 
-    mix_job(job_dir, preset=preset, music_path=music)
+    mix_job(
+        job_dir,
+        preset=preset,
+        music_path=music,
+        intro_delay_sec=0.0,
+        outro_tail_sec=0.0,
+    )
 
     samples, rate = _mono_samples(job_dir / "final.wav")
     ducked = _tone_amplitude(samples, rate, 1000.0, 0.2, 0.8)
@@ -515,7 +567,13 @@ def test_mix_voice_highpass_and_loudnorm_reach_final_when_music_present(tmp_path
     music = tmp_path / "silence_music.wav"
     _write_wav(music, b"\x00" * (4 * 24000 * 2))
 
-    mix_job(job_dir, preset="san_khau", music_path=music)
+    mix_job(
+        job_dir,
+        preset="san_khau",
+        music_path=music,
+        intro_delay_sec=0.0,
+        outro_tail_sec=0.0,
+    )
 
     samples, rate = _mono_samples(job_dir / "final.wav")
     low_amp = _tone_amplitude(samples, rate, 35.0, 0.5, 3.0)
@@ -538,7 +596,13 @@ def test_mix_reverb_has_no_slapback_echo_spikes_and_is_stereo(tmp_path, preset_n
     music = tmp_path / "silence_music.wav"
     _write_wav(music, b"\x00" * (int(2.5 * sr) * 2))
 
-    mix_job(job_dir, preset=preset_name, music_path=music)
+    mix_job(
+        job_dir,
+        preset=preset_name,
+        music_path=music,
+        intro_delay_sec=0.0,
+        outro_tail_sec=0.0,
+    )
 
     pcm, out_rate, channels, _ = wav_bytes_to_pcm((job_dir / "final.wav").read_bytes())
     assert channels == 2
@@ -567,3 +631,136 @@ def test_mix_reverb_without_music_uses_ir_input(tmp_path):
     assert manifest["final"]["music"] is None
     assert (job_dir / "final.wav").exists()
     assert (job_dir / "final.mp3").exists()
+
+
+@requires_ffmpeg
+def test_mix_intro_and_outro_timeline_ducking_looping_and_fade_out(tmp_path):
+    from dataclasses import replace
+
+    from pipeline.mix import DuckingSettings
+
+    # Voice = 2.0s @ 220Hz; short BGM = 1.5s @ 1000Hz (must loop across 8.0s total).
+    job_dir = _job_with_pcm(tmp_path, _tone(2.0, freq=220.0, amp=0.5), 2.0)
+    music = tmp_path / "short_bgm.wav"
+    _write_wav(music, _tone(1.5, freq=1000.0, amp=0.35))
+
+    preset = replace(
+        load_mix_preset("san_khau"),
+        music_db=-10.0,
+        music_fade_in_s=0.2,
+        reverb=None,
+        intro_delay_sec=2.0,
+        outro_tail_sec=4.0,
+        ducking=DuckingSettings(
+            threshold=0.01, ratio=20.0, attack_ms=5.0, release_ms=100.0
+        ),
+    )
+
+    manifest = mix_job(job_dir, preset=preset, music_path=music)
+
+    assert manifest["intro_delay_sec"] == 2.0
+    assert manifest["outro_tail_sec"] == 4.0
+    assert manifest["final"]["intro_delay_sec"] == 2.0
+    assert manifest["final"]["outro_tail_sec"] == 4.0
+    assert manifest["final"]["outro_fade_out_sec"] == pytest.approx(2.4, abs=0.01)
+    assert manifest["final"]["duration_s"] == pytest.approx(8.0, abs=0.15)
+
+    samples, rate = _mono_samples(job_dir / "final.wav")
+    # [0..2s]: BGM solo, no speech
+    assert _tone_amplitude(samples, rate, 220.0, 0.4, 1.6) < 0.005
+    intro_bgm = _tone_amplitude(samples, rate, 1000.0, 0.4, 1.6)
+    assert intro_bgm > 0.02
+
+    # [2..4s]: speech active, BGM ducked
+    assert _tone_amplitude(samples, rate, 220.0, 2.3, 3.7) > 0.05
+    ducked_bgm = _tone_amplitude(samples, rate, 1000.0, 2.3, 3.7)
+    assert ducked_bgm < intro_bgm * 0.5
+
+    # [4..8s]: BGM solo returns (looped from 1.5s source), then fades out at the end
+    outro_bgm_early = _tone_amplitude(samples, rate, 1000.0, 4.4, 5.4)
+    assert outro_bgm_early > ducked_bgm * 2.0
+    outro_tail = _rms(samples[int(7.8 * rate) : int(8.0 * rate)])
+    assert outro_tail < outro_bgm_early * 0.15
+
+
+@requires_ffmpeg
+def test_mix_reverb_tail_decays_into_outro(tmp_path):
+    # Voice 1.0s @ 300Hz, silence BGM, thien_tram (rt60_s=0.65), outro_tail_sec=2.0
+    sr = 24000
+    job_dir = _job_with_pcm(tmp_path, _tone(1.0, freq=300.0, amp=0.5, sample_rate=sr), 1.0)
+    music = tmp_path / "silence_bgm.wav"
+    _write_wav(music, b"\x00" * (sr * 2))
+
+    manifest = mix_job(
+        job_dir,
+        preset="thien_tram",
+        music_path=music,
+        intro_delay_sec=0.5,
+        outro_tail_sec=2.0,
+    )
+
+    assert manifest["final"]["duration_s"] == pytest.approx(3.5, abs=0.15)
+    samples, rate = _mono_samples(job_dir / "final.wav")
+    # Speech ends at t2 = 1.5s; immediately after at [1.55..1.75s] reverb tail should still be audible
+    speech_rms = _rms(samples[int(0.7 * rate) : int(1.3 * rate)])
+    tail_early_rms = _rms(samples[int(1.55 * rate) : int(1.75 * rate)])
+    tail_late_rms = _rms(samples[int(2.8 * rate) : int(3.2 * rate)])
+    assert speech_rms > 0.05
+    assert tail_early_rms > 0.002
+    assert tail_late_rms < tail_early_rms * 0.3
+
+
+@requires_ffmpeg
+def test_mix_intro_delay_precedes_spoken_dan_tho(tmp_path):
+    # Spoken Dẫn thơ (1.0s @ 330Hz) + 0.9s gap + Bài thơ (1.0s @ 220Hz) = 2.9s vocal
+    # With intro_delay_sec=1.5, outro_tail_sec=1.0 -> total 5.4s; Dẫn thơ starts at 1.5s.
+    job_dir = _job_with_pcm(tmp_path, _tone(1.0, freq=220.0, amp=0.4), 1.0)
+    _write_wav(job_dir / "intro.wav", _tone(1.0, freq=330.0, amp=0.4))
+    JobStore(job_dir).update(
+        lambda m: m
+        | {"intro": m["intro"] | {"enabled": True, "text": "Dẫn thơ.", "audio": "intro.wav"}}
+    )
+    music = tmp_path / "bgm.wav"
+    _write_wav(music, _tone(2.0, freq=1000.0, amp=0.3))
+
+    manifest = mix_job(
+        job_dir,
+        preset="san_khau",
+        music_path=music,
+        intro_delay_sec=1.5,
+        outro_tail_sec=1.0,
+    )
+
+    assert manifest["final"]["duration_s"] == pytest.approx(5.4, abs=0.2)
+    samples, rate = _mono_samples(job_dir / "final.wav")
+    assert _tone_amplitude(samples, rate, 330.0, 0.2, 1.2) < 0.005
+    assert _tone_amplitude(samples, rate, 330.0, 1.7, 2.3) > 0.02
+    assert _tone_amplitude(samples, rate, 220.0, 3.6, 4.2) > 0.02
+
+
+@requires_ffmpeg
+def test_cli_mix_accepts_intro_delay_and_outro_tail(tmp_path, capsys):
+    job_dir = _job_with_take(tmp_path, duration_s=2.0)
+    music = tmp_path / "bgm.wav"
+    _write_wav(music, _tone(2.0, freq=800.0, amp=0.25))
+
+    rc = mix_main(
+        [
+            str(job_dir),
+            "--preset",
+            "san_khau",
+            "--music",
+            str(music),
+            "--intro-delay",
+            "1.5",
+            "--outro-tail",
+            "2.5",
+        ]
+    )
+
+    assert rc == 0
+    manifest = JobStore(job_dir).read()
+    assert manifest["intro_delay_sec"] == 1.5
+    assert manifest["outro_tail_sec"] == 2.5
+    assert manifest["final"]["duration_s"] == pytest.approx(6.0, abs=0.15)
+    assert manifest["final"]["outro_fade_out_sec"] == pytest.approx(1.5, abs=0.01)

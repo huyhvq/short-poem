@@ -26,4 +26,6 @@ class RenderRequest(BaseModel):
     intro: bool = False
     intro_text: str | None = None
     music: str | None = None
+    intro_delay_sec: float | None = None
+    outro_tail_sec: float | None = None
     bypass_cache: bool = False

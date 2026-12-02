@@ -34,6 +34,7 @@ from ..controls import (
 )
 from ..intro import IntroJobError, IntroSuggestionError
 from ..jobstore import JobStore
+from ..mix import MixPresetError, validate_padding_sec
 from ..music import (
     MAX_MUSIC_UPLOAD_BYTES,
     MUSIC_MEDIA_TYPES,
@@ -112,17 +113,23 @@ class IntroRetryRequest(BaseModel):
     text: str | None = None
     mix_preset: str | None = None
     music: str | None = None
+    intro_delay_sec: float | None = None
+    outro_tail_sec: float | None = None
 
 
 class SelectRequest(BaseModel):
     take_index: int
     mix_preset: str | None = None
     music: str | None = None
+    intro_delay_sec: float | None = None
+    outro_tail_sec: float | None = None
 
 
 class RemixRequest(BaseModel):
     mix_preset: str | None = None
     music: str | None = None
+    intro_delay_sec: float | None = None
+    outro_tail_sec: float | None = None
 
 
 class RetryScoreRequest(BaseModel):
@@ -206,6 +213,18 @@ def _validate_mix_preset(state, name: str | None) -> None:
                 f"(đã có: {sorted(state.mix_book.presets)})"
             ),
         )
+
+
+def _validate_mix_padding(
+    intro_delay_sec: float | None, outro_tail_sec: float | None
+) -> None:
+    try:
+        if intro_delay_sec is not None:
+            validate_padding_sec(intro_delay_sec, "intro_delay_sec")
+        if outro_tail_sec is not None:
+            validate_padding_sec(outro_tail_sec, "outro_tail_sec")
+    except MixPresetError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _validate_rhythm(state, name: str | None) -> None:
@@ -446,6 +465,7 @@ async def post_intro_retry(job_id: str, body: IntroRetryRequest, request: Reques
     state = _state(request)
     job_dir = _job_dir(request, job_id)
     _validate_mix_preset(state, body.mix_preset)
+    _validate_mix_padding(body.intro_delay_sec, body.outro_tail_sec)
     manifest_before = JobStore(job_dir).read()
     music_manifest, disk_music = _resolve_job_music(state, manifest_before, body.music)
     try:
@@ -456,6 +476,8 @@ async def post_intro_retry(job_id: str, body: IntroRetryRequest, request: Reques
             preset=body.mix_preset,
             music_manifest=music_manifest,
             music_path=disk_music,
+            intro_delay_sec=body.intro_delay_sec,
+            outro_tail_sec=body.outro_tail_sec,
             cache=TTSCache(state.cache_root),
             bypass_cache=True,
         )
@@ -499,6 +521,7 @@ async def post_select_take(job_id: str, body: SelectRequest, request: Request):
     state = _state(request)
     job_dir = _job_dir(request, job_id)
     _validate_mix_preset(state, body.mix_preset)
+    _validate_mix_padding(body.intro_delay_sec, body.outro_tail_sec)
     manifest_before = JobStore(job_dir).read()
     music_manifest, disk_music = _resolve_job_music(state, manifest_before, body.music)
     try:
@@ -508,6 +531,8 @@ async def post_select_take(job_id: str, body: SelectRequest, request: Request):
             preset=body.mix_preset,
             music_manifest=music_manifest,
             music_path=disk_music,
+            intro_delay_sec=body.intro_delay_sec,
+            outro_tail_sec=body.outro_tail_sec,
         )
     except Exception as exc:  # noqa: BLE001 - mix lỗi đã ghi vào stage mix
         _raise_http(exc, request=request, job_id=job_id)
@@ -519,6 +544,7 @@ async def post_remix_job(job_id: str, body: RemixRequest, request: Request):
     state = _state(request)
     job_dir = _job_dir(request, job_id)
     _validate_mix_preset(state, body.mix_preset)
+    _validate_mix_padding(body.intro_delay_sec, body.outro_tail_sec)
     manifest_before = JobStore(job_dir).read()
     music_manifest, disk_music = _resolve_job_music(state, manifest_before, body.music)
     try:
@@ -527,6 +553,8 @@ async def post_remix_job(job_id: str, body: RemixRequest, request: Request):
             preset=body.mix_preset,
             music_manifest=music_manifest,
             music_path=disk_music,
+            intro_delay_sec=body.intro_delay_sec,
+            outro_tail_sec=body.outro_tail_sec,
         )
     except Exception as exc:  # noqa: BLE001
         _raise_http(exc, request=request, job_id=job_id)

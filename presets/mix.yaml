@@ -19,6 +19,8 @@ presets:
       range_lu: 11.0
     music_fade_in_s: 1.5
     music_fade_out_s: 2.5
+    intro_delay_sec: 2.0
+    outro_tail_sec: 4.0
     ducking:
       threshold: 0.05
       ratio: 8.0
@@ -47,6 +49,8 @@ presets:
       range_lu: 11.0
     music_fade_in_s: 2.0
     music_fade_out_s: 3.0
+    intro_delay_sec: 2.0
+    outro_tail_sec: 4.0
     ducking:
       threshold: 0.06
       ratio: 6.0
@@ -75,6 +79,8 @@ presets:
       range_lu: 11.0
     music_fade_in_s: 3.0
     music_fade_out_s: 4.0
+    intro_delay_sec: 2.0
+    outro_tail_sec: 4.0
     ducking:
       threshold: 0.04
       ratio: 10.0
@@ -103,6 +109,8 @@ presets:
       range_lu: 11.0
     music_fade_in_s: 0.0
     music_fade_out_s: 0.0
+    intro_delay_sec: 0.0
+    outro_tail_sec: 0.0
     ducking:
       threshold: 0.05
       ratio: 8.0

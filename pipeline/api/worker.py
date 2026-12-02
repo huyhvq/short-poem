@@ -17,7 +17,7 @@ from ..jobstore import (
     record_error,
     stage_finished,
 )
-from ..mix import MixBook, mix_job
+from ..mix import MixBook, mix_job, resolve_mix_padding
 from ..music import resolve_disk_music_path
 from ..render import run_job
 from ..respell import validate_respell_entries
@@ -129,6 +129,11 @@ class RenderWorker:
                 music, music_dir=self.music_dir, fallback=self.music_path
             )
             mix_preset = request.mix_preset or self.mix_book.selected
+            intro_delay_sec, outro_tail_sec, _ = resolve_mix_padding(
+                self.mix_book.get(mix_preset),
+                intro_delay_sec=request.intro_delay_sec,
+                outro_tail_sec=request.outro_tail_sec,
+            )
             rhythm_name = request.rhythm or self.rhythm_book.selected
             rhythm_arg = (
                 RhythmPreset.from_dict(
@@ -172,6 +177,8 @@ class RenderWorker:
                     "apply_global_respell": bool(request.apply_global_respell),
                     "mix_preset": mix_preset,
                     "music": music,
+                    "intro_delay_sec": intro_delay_sec,
+                    "outro_tail_sec": outro_tail_sec,
                     "voice": voice,
                     "style": style,
                 },
@@ -202,6 +209,8 @@ class RenderWorker:
                             job_dir,
                             preset=mix_preset,
                             music_path=disk_music,
+                            intro_delay_sec=intro_delay_sec,
+                            outro_tail_sec=outro_tail_sec,
                         )
                     except Exception:  # noqa: BLE001 - mix_job đã ghi stage failed
                         pass

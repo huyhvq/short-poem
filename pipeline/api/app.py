@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from ..config import REPO_ROOT, Config
 from ..constants import sanitize_style_prompt
 from ..jobstore import JobStore, ManifestError
-from ..mix import load_mix_book
+from ..mix import MixPresetError, load_mix_book, resolve_mix_padding
 from ..music import MusicPathError, normalize_music_choice
 from ..normalize import validate_poem_limits
 from ..recent import load_recent
@@ -216,6 +216,15 @@ def create_app(
                 detail=f"không có Preset mix {body.mix_preset!r} "
                 f"(đã có: {sorted(mix_book.presets)})",
             )
+        selected_mix_preset = mix_book.get(mix_preset)
+        try:
+            intro_delay_sec, outro_tail_sec, _ = resolve_mix_padding(
+                selected_mix_preset,
+                intro_delay_sec=body.intro_delay_sec,
+                outro_tail_sec=body.outro_tail_sec,
+            )
+        except MixPresetError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             job_music, _disk_music = normalize_music_choice(
                 body.music, music_dir=music_dir_p, default_music=music
@@ -254,6 +263,8 @@ def create_app(
             emphasis=body.emphasis,
             mix_preset=mix_preset,
             music=job_music,
+            intro_delay_sec=intro_delay_sec,
+            outro_tail_sec=outro_tail_sec,
             intro={
                 "enabled": bool(body.intro),
                 "text": body.intro_text or "",
@@ -265,7 +276,14 @@ def create_app(
             state="queued",
         )
         store.write_text("poem.txt", body.poem)
-        queued_body = body.model_copy(update={"music": job_music, "respell": respell_map})
+        queued_body = body.model_copy(
+            update={
+                "music": job_music,
+                "respell": respell_map,
+                "intro_delay_sec": intro_delay_sec,
+                "outro_tail_sec": outro_tail_sec,
+            }
+        )
         await worker.submit(job_id, queued_body)
 
         return JSONResponse(
@@ -352,6 +370,8 @@ def create_app(
                 "name": preset.name,
                 "label": preset.label,
                 "music_db": preset.music_db,
+                "intro_delay_sec": preset.intro_delay_sec,
+                "outro_tail_sec": preset.outro_tail_sec,
             }
             for preset in mix_book.presets.values()
         ]

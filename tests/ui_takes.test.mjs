@@ -866,3 +866,120 @@ test("renderTakesPanel wires music selection + retry-score, and renderRecentPane
   delButtons[0].click();
   assert.deepEqual(deleted, ["job-done"]);
 });
+
+test("renderTakesPanel wires intro/outro padding inputs, syncs presets, and disables on dry preset", () => {
+  const doc = createMockDocument();
+  const container = doc.createElement("div");
+  let remixPayload = null;
+  let selectPayload = null;
+
+  renderTakesPanel(container, {
+    job: {
+      ...makeSampleJob(),
+      mix_preset: "san_khau",
+      intro_delay_sec: 2.0,
+      outro_tail_sec: 4.0,
+    },
+    presets: {
+      mix: {
+        selected: "san_khau",
+        presets: [
+          {
+            name: "san_khau",
+            label: "Sân khấu",
+            music_db: -22.0,
+            intro_delay_sec: 2.0,
+            outro_tail_sec: 4.0,
+          },
+          {
+            name: "san_khau_kho",
+            label: "Sân khấu khô",
+            music_db: null,
+            intro_delay_sec: 0.0,
+            outro_tail_sec: 0.0,
+          },
+        ],
+      },
+    },
+    busy: false,
+    onRemix: (preset, music, padding) => {
+      remixPayload = { preset, music, padding };
+    },
+    onSelectTake: (takeIndex, preset, music, padding) => {
+      selectPayload = { takeIndex, preset, music, padding };
+    },
+  });
+
+  const mixSelect = findOne(container, (el) => el.getAttribute("data-role") === "mix-preset");
+  const introInput = findOne(container, (el) => el.getAttribute("data-role") === "mix-intro-delay");
+  const outroInput = findOne(container, (el) => el.getAttribute("data-role") === "mix-outro-tail");
+  const remixBtn = findOne(container, (el) => el.getAttribute("data-role") === "remix-btn");
+
+  assert.equal(introInput.value, "2");
+  assert.equal(outroInput.value, "4");
+  assert.equal(introInput.disabled, false);
+  assert.equal(outroInput.disabled, false);
+
+  introInput.value = "1.5";
+  outroInput.value = "2.5";
+  for (const fn of introInput.listeners.input || []) fn();
+  remixBtn.click();
+  assert.deepEqual(remixPayload, {
+    preset: "san_khau",
+    music: null,
+    padding: { intro_delay_sec: 1.5, outro_tail_sec: 2.5 },
+  });
+
+  const selectBtns = findAll(container, (el) => el.getAttribute("data-role") === "select-take-btn");
+  selectBtns[0].click();
+  assert.deepEqual(selectPayload, {
+    takeIndex: 0,
+    preset: "san_khau",
+    music: null,
+    padding: { intro_delay_sec: 1.5, outro_tail_sec: 2.5 },
+  });
+
+  // Switching to dry preset resets to 0, disables padding inputs, and omits padding override
+  mixSelect.value = "san_khau_kho";
+  for (const fn of mixSelect.listeners.change || []) fn();
+  assert.equal(introInput.disabled, true);
+  assert.equal(outroInput.disabled, true);
+  assert.equal(introInput.value, "0");
+  assert.equal(outroInput.value, "0");
+  remixBtn.click();
+  assert.equal(remixPayload.preset, "san_khau_kho");
+  assert.equal(remixPayload.padding, undefined);
+
+  // Legacy/partial job with null padding must not coerce null to 0 on music preset
+  const nullPadContainer = doc.createElement("div");
+  renderTakesPanel(nullPadContainer, {
+    job: {
+      ...makeSampleJob(),
+      mix_preset: "san_khau",
+      intro_delay_sec: null,
+      outro_tail_sec: null,
+    },
+    presets: {
+      mix: {
+        selected: "san_khau",
+        presets: [
+          {
+            name: "san_khau",
+            label: "Sân khấu",
+            music_db: -22.0,
+            intro_delay_sec: 2.0,
+            outro_tail_sec: 4.0,
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(
+    findOne(nullPadContainer, (el) => el.getAttribute("data-role") === "mix-intro-delay").value,
+    "2"
+  );
+  assert.equal(
+    findOne(nullPadContainer, (el) => el.getAttribute("data-role") === "mix-outro-tail").value,
+    "4"
+  );
+});

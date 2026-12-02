@@ -273,6 +273,93 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
   }
   mixSelect.value = selected || options[0]?.name || "";
 
+  const findPresetMeta = (name) => options.find((item) => item.name === name) || null;
+  const isDryPreset = (meta) => Boolean(meta && meta.music_db === null);
+  const finiteNumberOrNull = (val) => {
+    if (val === null || val === undefined || val === "") return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  };
+  const defaultPadFor = (meta, key) => {
+    const metaVal = finiteNumberOrNull(meta?.[key]);
+    if (metaVal !== null) return metaVal;
+    if (isDryPreset(meta)) return 0;
+    return key === "intro_delay_sec" ? 2 : 4;
+  };
+  const initialMeta = findPresetMeta(mixSelect.value);
+  const initialDry = isDryPreset(initialMeta);
+  const samePresetAsJob = !job?.mix_preset || job.mix_preset === mixSelect.value;
+  const jobIntro = samePresetAsJob ? finiteNumberOrNull(job?.intro_delay_sec) : null;
+  const jobOutro = samePresetAsJob ? finiteNumberOrNull(job?.outro_tail_sec) : null;
+  const initialIntro =
+    jobIntro !== null ? jobIntro : defaultPadFor(initialMeta, "intro_delay_sec");
+  const initialOutro =
+    jobOutro !== null ? jobOutro : defaultPadFor(initialMeta, "outro_tail_sec");
+
+  const introDelayLabel = createEl(doc, "label", { className: "takes-label" }, "Intro nhạc");
+  const introDelayInput = createEl(doc, "input", {
+    type: "number",
+    className: "takes-padding-input",
+    "data-role": "mix-intro-delay",
+    min: "0",
+    max: "60",
+    step: "0.5",
+    value: String(initialIntro),
+    title: "BGM Intro solo trước khi vào giọng (giây)",
+    "aria-label": "BGM Intro solo (giây)",
+    disabled: jobBusy || !hasTakes || initialDry,
+  });
+  introDelayInput.value = String(initialIntro);
+
+  const outroTailLabel = createEl(doc, "label", { className: "takes-label" }, "Outro nhạc");
+  const outroTailInput = createEl(doc, "input", {
+    type: "number",
+    className: "takes-padding-input",
+    "data-role": "mix-outro-tail",
+    min: "0",
+    max: "60",
+    step: "0.5",
+    value: String(initialOutro),
+    title: "BGM Outro solo sau khi đọc xong (giây)",
+    "aria-label": "BGM Outro solo (giây)",
+    disabled: jobBusy || !hasTakes || initialDry,
+  });
+  outroTailInput.value = String(initialOutro);
+
+  let paddingEdited = false;
+  const markEdited = () => {
+    paddingEdited = true;
+  };
+  introDelayInput.addEventListener("input", markEdited);
+  outroTailInput.addEventListener("input", markEdited);
+
+  mixSelect.addEventListener("change", () => {
+    const nextMeta = findPresetMeta(mixSelect.value);
+    const nextDry = isDryPreset(nextMeta);
+    if (!paddingEdited || nextDry) {
+      introDelayInput.value = String(defaultPadFor(nextMeta, "intro_delay_sec"));
+      outroTailInput.value = String(defaultPadFor(nextMeta, "outro_tail_sec"));
+    }
+    if (nextDry) {
+      paddingEdited = false;
+    }
+    introDelayInput.disabled = jobBusy || !hasTakes || nextDry;
+    outroTailInput.disabled = jobBusy || !hasTakes || nextDry;
+  });
+
+  const readPadding = () => {
+    const meta = findPresetMeta(mixSelect.value);
+    if (isDryPreset(meta)) {
+      return undefined;
+    }
+    const introVal = finiteNumberOrNull(introDelayInput.value);
+    const outroVal = finiteNumberOrNull(outroTailInput.value);
+    return {
+      intro_delay_sec: introVal !== null ? Math.min(60, Math.max(0, introVal)) : 2,
+      outro_tail_sec: outroVal !== null ? Math.min(60, Math.max(0, outroVal)) : 4,
+    };
+  };
+
   let musicSelect = null;
   if (musicInfo.options.length > 0) {
     musicSelect = createEl(doc, "select", {
@@ -306,7 +393,7 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
   remixBtn.addEventListener("click", () => {
     if (remixBtn.disabled) return;
     if (typeof onRemix === "function") {
-      onRemix(mixSelect.value, musicSelect ? musicSelect.value : null);
+      onRemix(mixSelect.value, musicSelect ? musicSelect.value : null, readPadding());
     }
   });
 
@@ -315,6 +402,10 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
   if (musicSelect) {
     mixGroup.appendChild(musicSelect);
   }
+  mixGroup.appendChild(introDelayLabel);
+  mixGroup.appendChild(introDelayInput);
+  mixGroup.appendChild(outroTailLabel);
+  mixGroup.appendChild(outroTailInput);
   mixGroup.appendChild(remixBtn);
   toolbar.appendChild(mixGroup);
 
@@ -399,10 +490,15 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
   appendGroup.appendChild(appendBtn);
   toolbar.appendChild(appendGroup);
 
-  return toolbar;
+  return {
+    toolbar,
+    getMixPreset: () => mixSelect.value || job?.mix_preset || undefined,
+    getMusicPath: () => (musicSelect ? musicSelect.value : null),
+    getPadding: readPadding,
+  };
 }
 
-function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, waveformDeps }) {
+function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, getPadding, waveformDeps }) {
   const jobBusy = Boolean(busy || (job && BUSY_JOB_STATES.has(job.state)));
   const badge = getTakeStatusBadge(take, job);
   const scoreInfo = formatScoreBreakdown(take);
@@ -691,7 +787,8 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
     if (typeof onSelectTake === "function") {
       const mixPreset = typeof getMixPreset === "function" ? getMixPreset() : undefined;
       const musicPath = typeof getMusicPath === "function" ? getMusicPath() : undefined;
-      onSelectTake(take.index, mixPreset, musicPath);
+      const padding = typeof getPadding === "function" ? getPadding() : undefined;
+      onSelectTake(take.index, mixPreset, musicPath, padding);
     }
   });
   footer.appendChild(selectBtn);
@@ -734,22 +831,16 @@ export function renderTakesPanel(
     return;
   }
 
-  const toolbar = buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendTakes, onRetryScore });
+  const { toolbar, getMixPreset, getMusicPath, getPadding } = buildToolbar(doc, {
+    job,
+    presets,
+    musicTracks,
+    busy,
+    onRemix,
+    onAppendTakes,
+    onRetryScore,
+  });
   container.appendChild(toolbar);
-  const getMixPreset = () => {
-    const sel =
-      typeof toolbar.querySelector === "function"
-        ? toolbar.querySelector('[data-role="mix-preset"]')
-        : null;
-    return sel ? sel.value : job?.mix_preset || undefined;
-  };
-  const getMusicPath = () => {
-    const sel =
-      typeof toolbar.querySelector === "function"
-        ? toolbar.querySelector('[data-role="music-select"]')
-        : null;
-    return sel ? sel.value : job?.music || undefined;
-  };
 
   if (job && job.selected_reason) {
     const bannerClass =
@@ -768,7 +859,7 @@ export function renderTakesPanel(
   } else {
     for (const take of takes) {
       grid.appendChild(
-        buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, waveformDeps })
+        buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, getPadding, waveformDeps })
       );
     }
   }

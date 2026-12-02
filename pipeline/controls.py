@@ -19,7 +19,7 @@ from .jobstore import (
     infer_state,
     new_stage,
 )
-from .mix import mix_job
+from .mix import mix_job, validate_padding_sec
 from .preview import build_preview
 from .render import render_takes, take_manifest_entry, write_take_wav
 from .respell import validate_respell_entries
@@ -580,6 +580,55 @@ async def append_takes(
 # ---------------------------------------------------------------- select / remix
 
 
+def _apply_mix_options(
+    current: dict,
+    *,
+    mix_preset: str | None,
+    music_manifest: str | None,
+    intro_delay_sec: float | None,
+    outro_tail_sec: float | None,
+    preset_changed: bool = False,
+) -> None:
+    """Cập nhật Preset mix / nhạc / padding lên manifest; xoá padding cũ nếu đổi preset."""
+    if mix_preset is not None:
+        current["mix_preset"] = mix_preset
+    if music_manifest is not None:
+        current["music"] = music_manifest
+    if intro_delay_sec is not None:
+        current["intro_delay_sec"] = intro_delay_sec
+    elif preset_changed:
+        current.pop("intro_delay_sec", None)
+    if outro_tail_sec is not None:
+        current["outro_tail_sec"] = outro_tail_sec
+    elif preset_changed:
+        current.pop("outro_tail_sec", None)
+
+
+def _resolve_controls_padding(
+    manifest: dict,
+    *,
+    requested_preset: str | None,
+    intro_delay_sec: float | None,
+    outro_tail_sec: float | None,
+) -> tuple[float | None, float | None, bool]:
+    """Giữ padding tuỳ chỉnh của Job khi giữ nguyên preset; reset về preset mới khi đổi preset."""
+    preset_changed = (
+        requested_preset is not None
+        and requested_preset != manifest.get("mix_preset")
+    )
+    resolved_intro = (
+        validate_padding_sec(intro_delay_sec, "intro_delay_sec")
+        if intro_delay_sec is not None
+        else (None if preset_changed else manifest.get("intro_delay_sec"))
+    )
+    resolved_outro = (
+        validate_padding_sec(outro_tail_sec, "outro_tail_sec")
+        if outro_tail_sec is not None
+        else (None if preset_changed else manifest.get("outro_tail_sec"))
+    )
+    return resolved_intro, resolved_outro, preset_changed
+
+
 async def select_take(
     job_dir: Path | str,
     *,
@@ -587,6 +636,8 @@ async def select_take(
     preset: str | None = None,
     music_manifest: str | None = None,
     music_path: Path | str | None = None,
+    intro_delay_sec: float | None = None,
+    outro_tail_sec: float | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> dict:
     """Lưu lựa chọn Take (override) rồi remix từ cache; không gọi TTS."""
@@ -597,6 +648,12 @@ async def select_take(
     if take_index not in {int(take["index"]) for take in manifest.get("takes") or []}:
         raise ControlsError(f"Job {job_dir} không có Take index {take_index}.")
 
+    resolved_intro, resolved_outro, preset_changed = _resolve_controls_padding(
+        manifest,
+        requested_preset=preset,
+        intro_delay_sec=intro_delay_sec,
+        outro_tail_sec=outro_tail_sec,
+    )
     mix_preset = preset or manifest.get("mix_preset")
 
     def apply(current: dict) -> dict:
@@ -604,10 +661,14 @@ async def select_take(
         current["selected_mode"] = "override"
         current["selected_reason"] = f"người dùng chọn take {take_index + 1}"
         # Preset/nhạc đã chọn phải sống sót để thao tác sau không quay về cấu hình cũ.
-        if mix_preset is not None:
-            current["mix_preset"] = mix_preset
-        if music_manifest is not None:
-            current["music"] = music_manifest
+        _apply_mix_options(
+            current,
+            mix_preset=mix_preset,
+            music_manifest=music_manifest,
+            intro_delay_sec=resolved_intro,
+            outro_tail_sec=resolved_outro,
+            preset_changed=preset_changed,
+        )
         for take in current.get("takes") or []:
             take["selected"] = int(take["index"]) == take_index
         return current
@@ -622,6 +683,8 @@ async def select_take(
             preset=mix_preset,
             music_path=music_path,
             take_index=take_index,
+            intro_delay_sec=resolved_intro,
+            outro_tail_sec=resolved_outro,
             ffmpeg=ffmpeg,
         )
     except Exception:
@@ -636,6 +699,8 @@ async def remix_job(
     preset: str | None = None,
     music_manifest: str | None = None,
     music_path: Path | str | None = None,
+    intro_delay_sec: float | None = None,
+    outro_tail_sec: float | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> dict:
     """Remix **Final** với Preset mix / nhạc mới mà vẫn giữ nguyên `selected_mode` (0đ TTS)."""
@@ -646,18 +711,34 @@ async def remix_job(
     if not takes:
         raise ControlsError(f"Job {job_dir} chưa có Take nào để remix.")
 
+    resolved_intro, resolved_outro, preset_changed = _resolve_controls_padding(
+        manifest,
+        requested_preset=preset,
+        intro_delay_sec=intro_delay_sec,
+        outro_tail_sec=outro_tail_sec,
+    )
     mix_preset = preset or manifest.get("mix_preset")
     selected_take = manifest.get("selected_take")
     take_index = int(selected_take) if selected_take is not None else int(takes[0]["index"])
 
     def remember(current: dict) -> dict:
-        if mix_preset is not None:
-            current["mix_preset"] = mix_preset
-        if music_manifest is not None:
-            current["music"] = music_manifest
+        _apply_mix_options(
+            current,
+            mix_preset=mix_preset,
+            music_manifest=music_manifest,
+            intro_delay_sec=resolved_intro,
+            outro_tail_sec=resolved_outro,
+            preset_changed=preset_changed,
+        )
         return current
 
-    if mix_preset is not None or music_manifest is not None:
+    if (
+        mix_preset is not None
+        or music_manifest is not None
+        or resolved_intro is not None
+        or resolved_outro is not None
+        or preset_changed
+    ):
         store.update(remember)
 
     try:
@@ -667,6 +748,8 @@ async def remix_job(
             preset=mix_preset,
             music_path=music_path,
             take_index=take_index,
+            intro_delay_sec=resolved_intro,
+            outro_tail_sec=resolved_outro,
             ffmpeg=ffmpeg,
         )
     except Exception:
@@ -682,6 +765,8 @@ async def retry_intro_and_mix(
     preset: str | None = None,
     music_manifest: str | None = None,
     music_path: Path | str | None = None,
+    intro_delay_sec: float | None = None,
+    outro_tail_sec: float | None = None,
     ffmpeg: str = "ffmpeg",
     cache=None,
     bypass_cache: bool = True,
@@ -694,13 +779,29 @@ async def retry_intro_and_mix(
         raise ControlsError(
             f"Job {job_dir} chưa có Take nào; hãy render Bài thơ trước."
         )
+    resolved_intro, resolved_outro, preset_changed = _resolve_controls_padding(
+        manifest,
+        requested_preset=preset,
+        intro_delay_sec=intro_delay_sec,
+        outro_tail_sec=outro_tail_sec,
+    )
     mix_preset = preset or manifest.get("mix_preset")
-    if preset is not None or music_manifest is not None:
+    if (
+        preset is not None
+        or music_manifest is not None
+        or resolved_intro is not None
+        or resolved_outro is not None
+        or preset_changed
+    ):
         def remember_preset(current: dict) -> dict:
-            if preset is not None:
-                current["mix_preset"] = mix_preset
-            if music_manifest is not None:
-                current["music"] = music_manifest
+            _apply_mix_options(
+                current,
+                mix_preset=mix_preset if preset is not None else None,
+                music_manifest=music_manifest,
+                intro_delay_sec=resolved_intro,
+                outro_tail_sec=resolved_outro,
+                preset_changed=preset_changed,
+            )
             return current
 
         store.update(remember_preset)
@@ -721,6 +822,8 @@ async def retry_intro_and_mix(
                 job_dir,
                 preset=mix_preset,
                 music_path=music_path,
+                intro_delay_sec=resolved_intro,
+                outro_tail_sec=resolved_outro,
                 ffmpeg=ffmpeg,
             )
         except Exception:
@@ -795,6 +898,8 @@ async def retry_score_and_mix(
                 preset=updated.get("mix_preset"),
                 music_path=music_path,
                 take_index=int(selected_take),
+                intro_delay_sec=updated.get("intro_delay_sec"),
+                outro_tail_sec=updated.get("outro_tail_sec"),
                 ffmpeg=ffmpeg,
             )
         except Exception:

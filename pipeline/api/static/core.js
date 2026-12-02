@@ -6,6 +6,22 @@
 export const DEFAULT_STYLE =
   "calm, warm poetic recitation, unhurried natural pacing, gentle restrained emotion";
 
+export const MAX_PADDING_SEC = 60;
+
+export function parseMixPaddingSec(rawValue, label = "Thời lượng nhạc") {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return { ok: true, value: null };
+  }
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || num < 0 || num > MAX_PADDING_SEC) {
+    return {
+      ok: false,
+      error: `${label} phải là số từ 0 đến ${MAX_PADDING_SEC} giây.`,
+    };
+  }
+  return { ok: true, value: num };
+}
+
 export const STAGE_META = Object.freeze([
   { key: "normalize", label: "Chuẩn hoá" },
   { key: "intro", label: "Dẫn thơ" },
@@ -186,6 +202,15 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
     };
   }
 
+  const introPad = parseMixPaddingSec(form?.introDelaySec, "Intro nhạc (s)");
+  if (!introPad.ok) {
+    return { ok: false, error: introPad.error };
+  }
+  const outroPad = parseMixPaddingSec(form?.outroTailSec, "Outro nhạc (s)");
+  if (!outroPad.ok) {
+    return { ok: false, error: outroPad.error };
+  }
+
   const hasRespell =
     form?.respell &&
     typeof form.respell === "object" &&
@@ -211,6 +236,8 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
     emphasis: Array.isArray(form?.emphasis) ? form.emphasis : null,
     mix_preset: form?.mix_preset ? String(form.mix_preset) : null,
     music: form?.music ? String(form.music) : null,
+    intro_delay_sec: introPad.value,
+    outro_tail_sec: outroPad.value,
     takes: takesNum,
     intro: introEnabled && introTrimmed.length > 0,
     intro_text: introEnabled && introTrimmed.length > 0 ? introTrimmed : null,
