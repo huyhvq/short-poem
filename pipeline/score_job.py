@@ -175,13 +175,18 @@ async def _score_job_impl(
             continue
         pcm, sample_rate, channels, sampwidth = wav_bytes_to_pcm(wav_path.read_bytes())
         duration = wav_duration_s(pcm, sample_rate, channels, sampwidth)
+        # Take sửa tay: transcript cũ không còn khớp audio, pause repair có thể
+        # ghi đè bản người dùng vừa upload, và audio không được vào cache dùng chung.
+        manual_edit = bool(
+            isinstance(take.get("manual_edit"), dict) and take.get("manual_edit")
+        )
 
         asr_path = asr_dir / f"take{index + 1}.json"
         transcript = None
         attempts = []
         reused = False
         asr_error = ""
-        if asr_path.exists() and not force_asr:
+        if asr_path.exists() and not force_asr and not manual_edit:
             stored = json.loads(asr_path.read_text(encoding="utf-8"))
             transcript = TranscriptResult(
                 text=stored.get("text", ""),
@@ -268,7 +273,7 @@ async def _score_job_impl(
             )
 
         repairs: list[dict] = []
-        if transcript is not None and transcript.words:
+        if transcript is not None and transcript.words and not manual_edit:
             repaired_pcm, repairs, repaired_words = repair_take_pauses(
                 pcm,
                 sample_rate,
@@ -321,6 +326,7 @@ async def _score_job_impl(
             and transcript is not None
             and not score.hard_fail
             and not score.unscored
+            and not manual_edit
         ):
             tid = str(take.get("take_id") or "")
             if tid:
@@ -364,6 +370,10 @@ async def _score_job_impl(
             "asr_attempt_cost_usd": attempt_cost,
             "duration_s": duration,
         }
+        # Chấm lại thành công audio sửa tay thì score hết stale, nhưng `manual_edit`
+        # vẫn ở lại để UI biết Take này không do TTS sinh ra.
+        if manual_edit and transcript is not None:
+            take_updates[index]["score_status"] = "ok"
 
     pick = auto_pick(scores)
     selected = pick.take_index

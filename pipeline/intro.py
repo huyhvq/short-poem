@@ -497,6 +497,9 @@ async def retry_intro(
 
     def finish_intro(current: dict) -> dict:
         intro = current.setdefault("intro", {})
+        # TTS mới ghi đè intro.wav nên xoá dấu sửa tay cũ (nếu có).
+        intro.pop("manual_edit", None)
+        intro.pop("duration_s", None)
         intro.update(
             {
                 "enabled": True,

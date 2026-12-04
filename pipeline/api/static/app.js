@@ -24,13 +24,17 @@ import {
   subscribeJobEvents,
   suggestIntro,
   suggestRhythm,
+  uploadIntroAudio,
   uploadMusicTrack,
+  uploadTakeAudio,
 } from "./api.js";
 import {
   DEFAULT_STYLE,
   STAGE_META,
   applySseEvent,
   buildRenderPayload,
+  cacheBustedUrl,
+  canRegenerateIntro,
   collectJobDiagnostics,
   countPoemLines,
   createInitialProgress,
@@ -38,9 +42,11 @@ import {
   formatPauseKind,
   formatRespellLines,
   formatUsd,
+  manualAudioDownloadName,
   mergeRespellEntries,
   parseRespellLines,
   progressFromJob,
+  resolveFinalRawDownloads,
 } from "./core.js";
 import { drawWaveformCanvas, loadAndDrawWaveform } from "./waveform.js";
 
@@ -72,6 +78,20 @@ const state = {
 };
 
 const el = {
+  headerJobTitle: document.getElementById("header-job-title"),
+  themeToggleBtn: document.getElementById("theme-toggle-btn"),
+  historyDrawerBtn: document.getElementById("history-drawer-btn"),
+  historyCountBadge: document.getElementById("history-count-badge"),
+  historyDrawer: document.getElementById("history-drawer"),
+  historyDrawerBackdrop: document.getElementById("history-drawer-backdrop"),
+  historyDrawerClose: document.getElementById("history-drawer-close"),
+  introAccordion: document.getElementById("intro-accordion"),
+  costPopoverWrap: document.getElementById("cost-popover-wrap"),
+  costPopoverBtn: document.getElementById("cost-popover-btn"),
+  finalMoreWrap: document.getElementById("final-more-wrap"),
+  finalMoreBtn: document.getElementById("final-more-btn"),
+  errorsDetails: document.getElementById("errors-details"),
+  errorsSummaryBadge: document.getElementById("errors-summary-badge"),
   healthBanner: document.getElementById("health-banner"),
   authUserBar: document.getElementById("auth-user-bar"),
   authUserLabel: document.getElementById("auth-user-label"),
@@ -128,6 +148,15 @@ const el = {
   introStyleInput: document.getElementById("intro-style-input"),
   suggestIntroBtn: document.getElementById("suggest-intro-btn"),
   introSuggestStatus: document.getElementById("intro-suggest-status"),
+  introRegenerateRow: document.getElementById("intro-regenerate-row"),
+  regenerateIntroBtn: document.getElementById("regenerate-intro-btn"),
+  introRegenerateStatus: document.getElementById("intro-regenerate-status"),
+  introAudioRow: document.getElementById("intro-audio-row"),
+  introAudioPlayer: document.getElementById("intro-audio-player"),
+  introAudioDownload: document.getElementById("intro-audio-download"),
+  introAudioReplaceBtn: document.getElementById("intro-audio-replace-btn"),
+  introAudioReplaceInput: document.getElementById("intro-audio-replace-input"),
+  introAudioStatus: document.getElementById("intro-audio-status"),
   bootstrapError: document.getElementById("bootstrap-error"),
   formError: document.getElementById("form-error"),
   previewBtn: document.getElementById("preview-btn"),
@@ -154,6 +183,9 @@ const el = {
   finalDownloads: document.getElementById("final-downloads"),
   downloadWav: document.getElementById("download-wav"),
   downloadMp3: document.getElementById("download-mp3"),
+  downloadRawIntro: document.getElementById("download-raw-intro"),
+  downloadRawTake: document.getElementById("download-raw-take"),
+  downloadRawTakeLabel: document.getElementById("download-raw-take-label"),
   costTotalBadge: document.getElementById("cost-total-badge"),
   costTts: document.getElementById("cost-tts"),
   costAsr: document.getElementById("cost-asr"),
@@ -245,9 +277,19 @@ function updateLineCount() {
 
 function renderHealth(health) {
   state.health = health;
+  if (!el.healthBanner) return;
   if (!health) {
     el.healthBanner.className = "health-banner degraded";
-    el.healthBanner.textContent = "Không kiểm tra được /api/health.";
+    el.healthBanner.innerHTML = `
+      <button type="button" class="health-trigger" aria-expanded="false">
+        <span class="health-dot" aria-hidden="true"></span>
+        <span>Lỗi kiểm tra</span>
+      </button>
+      <div class="health-popover">
+        <div class="health-popover-title">Trạng thái hệ thống</div>
+        <div class="health-warn-text">Không kiểm tra được /api/health.</div>
+      </div>
+    `;
     return;
   }
 
@@ -272,18 +314,40 @@ function renderHealth(health) {
     .filter((item) => !item.ok)
     .map((item) => item.hint);
 
-  el.healthBanner.innerHTML =
-    pills
-      .map(
-        (item) =>
-          `<span class="pill ${item.ok ? "pill-ok" : "pill-bad"}"><span class="pill-dot" aria-hidden="true"></span>${escapeHtml(
-            item.label,
-          )}: ${item.ok ? "OK" : "Thiếu"}</span>`,
-      )
-      .join("") +
-    (warnings.length
-      ? `<span class="health-warn-text">${escapeHtml(warnings.join(" • "))}</span>`
-      : "");
+  el.healthBanner.innerHTML = `
+    <button type="button" class="health-trigger" aria-expanded="false">
+      <span class="health-dot" aria-hidden="true"></span>
+      <span>${isOk ? "System OK" : "Cảnh báo"}</span>
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
+    <div class="health-popover">
+      <div class="health-popover-title">Kiểm tra hệ thống</div>
+      <div class="health-pills-col">
+        ${pills
+          .map(
+            (item) =>
+              `<div class="pill ${item.ok ? "pill-ok" : "pill-bad"}"><span class="pill-left"><span class="pill-dot" aria-hidden="true"></span>${escapeHtml(
+                item.label,
+              )}</span><span>${item.ok ? "OK" : "Thiếu"}</span></div>`,
+          )
+          .join("")}
+      </div>
+      ${
+        warnings.length
+          ? `<div class="health-warn-text">${escapeHtml(warnings.join(" • "))}</div>`
+          : ""
+      }
+    </div>
+  `;
+
+  const trigger = el.healthBanner.querySelector(".health-trigger");
+  trigger?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const open = el.healthBanner.classList.toggle("is-open");
+    trigger.setAttribute("aria-expanded", open ? "true" : "false");
+  });
 }
 
 function populateSelect(selectEl, items, selectedValue, mapOption) {
@@ -679,7 +743,7 @@ function renderProgress() {
 
   el.progressBarFill.style.width = `${prog.percent}%`;
   el.progressPercent.textContent = `${prog.percent}%`;
-  el.progressCost.textContent = `Chi phí hiện tại: ${formatUsd(prog.cost_usd)}`;
+  el.progressCost.textContent = formatUsd(prog.cost_usd);
 
   el.stageList.innerHTML = STAGE_META.map(({ key, label }) => {
     const st = prog.stages[key] || { status: "pending", done: 0, total: 1 };
@@ -695,11 +759,14 @@ function renderProgress() {
   }).join("");
 }
 
-const FINAL_WAVE_STYLE = {
-  background: "#0b0c0e",
-  color: "#525866",
-  playedColor: "#f59e0b",
-};
+function getFinalWaveStyle() {
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  return {
+    background: "transparent",
+    color: isDark ? "#52525B" : "#C4C0B5",
+    playedColor: isDark ? "#F59E0B" : "#D97706",
+  };
+}
 
 const finalTransportState = {
   url: null,
@@ -751,7 +818,7 @@ function syncFinalTransportUi() {
   if (el.finalWaveformCanvas) {
     // Empty peaks draw a flat baseline; never invent an audio shape.
     drawWaveformCanvas(el.finalWaveformCanvas, finalTransportState.peaks || [], {
-      ...FINAL_WAVE_STYLE,
+      ...getFinalWaveStyle(),
       playedRatio: ratio,
     });
   }
@@ -847,7 +914,7 @@ function loadFinalTransportSource(srcUrl) {
     audioUrl: srcUrl,
     canvas: el.finalWaveformCanvas,
     binCount: 96,
-    style: FINAL_WAVE_STYLE,
+    style: getFinalWaveStyle(),
   })
     .then((res) => {
       if (finalTransportState.url !== srcUrl) return;
@@ -864,6 +931,18 @@ function loadFinalTransportSource(srcUrl) {
     });
 }
 
+function syncRawDownloadLink(linkEl, url, filename, version) {
+  if (!linkEl) return false;
+  if (!url) {
+    linkEl.classList.add("hidden");
+    return false;
+  }
+  linkEl.href = cacheBustedUrl(url, version);
+  linkEl.setAttribute("download", filename);
+  linkEl.classList.remove("hidden");
+  return true;
+}
+
 function renderFinalPanel(job) {
   const finalPanelEl = document.getElementById("final-panel");
   if (!job) {
@@ -871,6 +950,10 @@ function renderFinalPanel(job) {
     el.finalModeBadge.classList.add("hidden");
     el.finalSummary.textContent = "Chưa có Final audio.";
     resetFinalTransport();
+    el.downloadWav?.classList.add("hidden");
+    el.downloadMp3?.classList.add("hidden");
+    el.downloadRawIntro?.classList.add("hidden");
+    el.downloadRawTake?.classList.add("hidden");
     el.finalDownloads.classList.add("hidden");
     return;
   }
@@ -889,6 +972,7 @@ function renderFinalPanel(job) {
   const wavUrl = job.urls?.final_wav || null;
   const mp3Url = job.urls?.final_mp3 || null;
   const playUrl = mp3Url || wavUrl;
+  const rawDownloads = resolveFinalRawDownloads(job);
 
   if (playUrl) {
     if (finalPanelEl) finalPanelEl.classList.add("is-ready");
@@ -919,7 +1003,6 @@ function renderFinalPanel(job) {
     } else {
       el.downloadMp3.classList.add("hidden");
     }
-    el.finalDownloads.classList.remove("hidden");
   } else {
     if (finalPanelEl) finalPanelEl.classList.remove("is-ready");
     el.finalSummary.textContent =
@@ -927,8 +1010,31 @@ function renderFinalPanel(job) {
         ? "Đang xử lý Final…"
         : "Job này chưa có Final audio.";
     resetFinalTransport();
-    el.finalDownloads.classList.add("hidden");
+    el.downloadWav?.classList.add("hidden");
+    el.downloadMp3?.classList.add("hidden");
   }
+
+  const hasRawIntro = syncRawDownloadLink(
+    el.downloadRawIntro,
+    rawDownloads.introUrl,
+    rawDownloads.introFilename,
+    job.updated_at,
+  );
+  if (el.downloadRawTakeLabel && rawDownloads.takeDisplayIndex) {
+    el.downloadRawTakeLabel.textContent = `Tải Take #${rawDownloads.takeDisplayIndex} gốc`;
+  }
+  const hasRawTake = syncRawDownloadLink(
+    el.downloadRawTake,
+    rawDownloads.takeUrl,
+    rawDownloads.takeFilename,
+    job.updated_at,
+  );
+  const hasAnySecondary = Boolean(wavUrl || hasRawIntro || hasRawTake);
+  if (el.finalMoreWrap) {
+    el.finalMoreWrap.classList.toggle("hidden", !hasAnySecondary);
+  }
+  const hasAnyDownload = Boolean(mp3Url || hasAnySecondary);
+  el.finalDownloads.classList.toggle("hidden", !hasAnyDownload);
 }
 
 function renderCostPanel(job) {
@@ -964,12 +1070,29 @@ const CATEGORY_LABELS = {
 
 function renderErrorsAndScoresPanel(job) {
   if (!job) {
+    if (el.errorsSummaryBadge) {
+      el.errorsSummaryBadge.textContent = "Chưa có Job";
+      el.errorsSummaryBadge.className = "badge";
+    }
+    if (el.errorsDetails) el.errorsDetails.open = false;
     el.errorsPanel.innerHTML =
       '<p class="muted">Chưa có lỗi hoặc lý do Score nào.</p>';
     return;
   }
 
   const diag = collectJobDiagnostics(job);
+  if (el.errorsSummaryBadge) {
+    if (diag.errors.length > 0 || diag.introFailed) {
+      el.errorsSummaryBadge.textContent = `${Math.max(1, diag.errors.length)} lỗi`;
+      el.errorsSummaryBadge.className = "badge failed";
+    } else {
+      el.errorsSummaryBadge.textContent = "Không có lỗi";
+      el.errorsSummaryBadge.className = "badge ok";
+    }
+  }
+  if (el.errorsDetails) {
+    el.errorsDetails.open = Boolean(diag.errors.length > 0 || diag.introFailed);
+  }
   const chunks = [];
 
   if (diag.selectedReason) {
@@ -1067,7 +1190,7 @@ function renderErrorsAndScoresPanel(job) {
     el.errorsPanel.innerHTML = chunks.join("");
     const retryBtn = document.getElementById("retry-intro-btn");
     if (retryBtn) {
-      retryBtn.addEventListener("click", handleRetryIntro);
+      retryBtn.addEventListener("click", () => runRetryIntro({ source: "errorPanel" }));
     }
   }
 }
@@ -1080,6 +1203,7 @@ function renderTakesSection() {
       musicTracks: state.musicTracks,
       busy: state.busy,
       onSelectTake: handleSelectTake,
+      onReplaceTakeAudio: handleReplaceTakeAudio,
       onRemix: handleRemix,
       onAppendTakes: handleAppendTakes,
       onRetryScore: handleRetryScore,
@@ -1120,6 +1244,9 @@ function renderTakesSection() {
 }
 
 function renderRecentSection() {
+  if (el.historyCountBadge) {
+    el.historyCountBadge.textContent = String(state.jobs.length);
+  }
   if (state.recentModule?.renderRecentPanel) {
     state.recentModule.renderRecentPanel(el.recentPanel, {
       jobs: state.jobs,
@@ -1161,9 +1288,78 @@ function renderRecentSection() {
   }
 }
 
+function renderIntroAudioRow(job) {
+  const hasTakes = Boolean(job && Array.isArray(job.takes) && job.takes.length > 0);
+  if (el.introRegenerateRow) {
+    el.introRegenerateRow.classList.toggle("hidden", !hasTakes);
+    if (!job && el.introRegenerateStatus) {
+      el.introRegenerateStatus.textContent = "";
+    }
+  }
+  if (el.regenerateIntroBtn) {
+    el.regenerateIntroBtn.disabled = !canRegenerateIntro(job, state.busy);
+  }
+
+  const row = el.introAudioRow;
+  if (!row) return;
+  const url = job?.urls?.intro;
+  if (!url) {
+    row.classList.add("hidden");
+    if (el.introAudioPlayer) {
+      el.introAudioPlayer.pause?.();
+      el.introAudioPlayer.removeAttribute?.("src");
+    }
+    if (el.introAudioStatus) el.introAudioStatus.textContent = "";
+    return;
+  }
+  row.classList.remove("hidden");
+  const versioned = cacheBustedUrl(url, job.updated_at);
+  if (el.introAudioPlayer && el.introAudioPlayer.getAttribute("src") !== versioned) {
+    el.introAudioPlayer.src = versioned;
+    el.introAudioPlayer.load?.();
+  }
+  if (el.introAudioDownload) {
+    el.introAudioDownload.href = versioned;
+    el.introAudioDownload.setAttribute(
+      "download",
+      manualAudioDownloadName(job.job_id, { kind: "intro" }),
+    );
+  }
+  if (el.introAudioReplaceBtn) {
+    const jobBusy = job.state === "queued" || job.state === "running";
+    el.introAudioReplaceBtn.disabled = Boolean(state.busy || jobBusy);
+  }
+}
+
+function syncHeaderJobTitle(job = state.activeJob) {
+  if (!el.headerJobTitle) return;
+  if (job && job.job_id) {
+    const title = String(job.title || "").trim();
+    const author = String(job.author || "").trim();
+    const label = title
+      ? author
+        ? `${title} — ${author}`
+        : title
+      : job.job_id;
+    el.headerJobTitle.textContent = label;
+    el.headerJobTitle.title = label;
+    return;
+  }
+  const draftTitle = el.titleInput?.value?.trim() || "";
+  const draftAuthor = el.authorInput?.value?.trim() || "";
+  const draftLabel = draftTitle
+    ? draftAuthor
+      ? `${draftTitle} — ${draftAuthor}`
+      : draftTitle
+    : "Bản thảo mới";
+  el.headerJobTitle.textContent = draftLabel;
+  el.headerJobTitle.title = draftLabel;
+}
+
 function setActiveJob(job) {
   state.activeJob = job;
   state.activeJobId = job?.job_id || null;
+  syncHeaderJobTitle(job);
   if (
     job?.mix_preset &&
     [...el.mixPresetSelect.options].some((o) => o.value === job.mix_preset)
@@ -1181,6 +1377,7 @@ function setActiveJob(job) {
   state.progress = progressFromJob(job);
   renderProgress();
   renderFinalPanel(job);
+  renderIntroAudioRow(job);
   renderCostPanel(job);
   renderErrorsAndScoresPanel(job);
   renderTakesSection();
@@ -1194,6 +1391,7 @@ function setBusy(nextBusy) {
   el.suggestIntroBtn.disabled = nextBusy;
   el.suggestRhythmBtn.disabled = nextBusy;
   renderTakesSection();
+  renderIntroAudioRow(state.activeJob);
 }
 
 function revealProgressOnNarrow() {
@@ -1333,12 +1531,14 @@ function markJobLoading(jobId) {
   el.takesPanel.innerHTML = '<p class="muted empty-hint">Đang tải Job…</p>';
   el.finalSummary.textContent = "Đang tải Job…";
   resetFinalTransport();
+  renderIntroAudioRow(null);
   el.finalDownloads.classList.add("hidden");
   el.errorsPanel.innerHTML = '<p class="muted">Đang tải Job…</p>';
 }
 
 async function openJob(jobId) {
   if (!jobId) return;
+  closeHistoryDrawer();
   showFormError("");
   stopSse();
   setBusy(false);
@@ -1501,6 +1701,10 @@ async function handleRenderSubmit(event) {
   const maxTakes = Number(state.presets?.takes?.max || el.takesInput.max || 5);
   const built = buildRenderPayload(form, { maxTakes });
   if (!built.ok) {
+    if (form.introEnabled && !String(form.introText || "").trim() && el.introAccordion) {
+      el.introAccordion.open = true;
+      el.introText?.focus?.();
+    }
     showFormError(built.error);
     return;
   }
@@ -1518,6 +1722,7 @@ async function handleRenderSubmit(event) {
     );
     renderProgress();
     revealProgressOnNarrow();
+    renderIntroAudioRow(null);
     renderFinalPanel(null);
     renderCostPanel(null);
     renderErrorsAndScoresPanel(null);
@@ -1832,9 +2037,11 @@ async function handleDeleteJob(jobId) {
       stopSse();
       state.activeJob = null;
       state.activeJobId = null;
+      syncHeaderJobTitle(null);
       state.progress = createInitialProgress(3, true, null);
       renderProgress();
       renderFinalPanel(null);
+      renderIntroAudioRow(null);
       renderCostPanel(null);
       renderErrorsAndScoresPanel(null);
       renderTakesSection();
@@ -1861,29 +2068,114 @@ async function handleAppendTakes(count = 1) {
   }
 }
 
-async function handleRetryIntro() {
-  if (!state.activeJobId || state.busy) return;
+async function handleReplaceTakeAudio(takeIndex, file) {
+  if (!state.activeJobId || state.busy || !file) return;
   showFormError("");
-  const retryTextEl = document.getElementById("retry-intro-text");
-  const retryStyleEl = document.getElementById("retry-intro-style");
-  const text = retryTextEl ? retryTextEl.value.trim() : el.introText.value.trim();
-  const introStyle = retryStyleEl
-    ? retryStyleEl.value.trim()
-    : el.introStyleInput
-      ? el.introStyleInput.value.trim()
-      : "";
   setBusy(true);
   try {
-    const res = await retryIntro(state.activeJobId, {
-      text: text || null,
-      intro_style: introStyle || null,
-      mix_preset: el.mixPresetSelect.value || null,
-      music: state.activeJob?.music || el.musicSelect?.value || null,
-    });
+    const res = await uploadTakeAudio(state.activeJobId, takeIndex, file);
     if (res?.job) setActiveJob(res.job);
     await refreshRecentJobs();
   } catch (err) {
     if (err.job) setActiveJob(err.job);
+    showFormError(err.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleReplaceIntroAudio(file) {
+  if (!state.activeJobId || state.busy || !file) return;
+  showFormError("");
+  setBusy(true);
+  if (el.introAudioStatus) el.introAudioStatus.textContent = "Đang thay audio Dẫn thơ…";
+  try {
+    const res = await uploadIntroAudio(state.activeJobId, file);
+    if (res?.job) setActiveJob(res.job);
+    if (el.introAudioStatus) el.introAudioStatus.textContent = "Đã thay audio Dẫn thơ.";
+    await refreshRecentJobs();
+  } catch (err) {
+    if (err.job) setActiveJob(err.job);
+    if (el.introAudioStatus) {
+      el.introAudioStatus.textContent = `Thay audio lỗi: ${err.message}`;
+    }
+    showFormError(err.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runRetryIntro({ source = "errorPanel" } = {}) {
+  if (!state.activeJobId || state.busy) return;
+  showFormError("");
+  const retryTextEl =
+    source === "errorPanel" ? document.getElementById("retry-intro-text") : null;
+  const retryStyleEl =
+    source === "errorPanel" ? document.getElementById("retry-intro-style") : null;
+  const text = (retryTextEl ? retryTextEl.value : el.introText.value).trim();
+  const introStyle = (
+    retryStyleEl
+      ? retryStyleEl.value
+      : el.introStyleInput
+        ? el.introStyleInput.value
+        : ""
+  ).trim();
+
+  if (source === "form" && !text) {
+    const msg =
+      'Vui lòng nhập hoặc bấm "Gợi ý Dẫn thơ" trước khi Regenerate Dẫn thơ.';
+    if (el.introRegenerateStatus) el.introRegenerateStatus.textContent = msg;
+    showFormError(msg);
+    return;
+  }
+
+  if (
+    state.activeJob?.intro?.manual_edit &&
+    typeof window !== "undefined" &&
+    typeof window.confirm === "function"
+  ) {
+    const ok = window.confirm(
+      "Dẫn thơ đã được thay audio bằng tay. Regenerate Dẫn thơ sẽ render lại và ghi đè file đã sửa. Tiếp tục?",
+    );
+    if (!ok) return;
+  }
+
+  if (source === "form") {
+    el.introEnabled.checked = true;
+    if (el.introRegenerateStatus) {
+      el.introRegenerateStatus.textContent = "Đang regenerate Dẫn thơ & Remix…";
+    }
+  }
+
+  setBusy(true);
+  try {
+    // Không gửi mix_preset/music từ form để giữ nguyên cấu hình mix hiện tại của Job.
+    const res = await retryIntro(state.activeJobId, {
+      text: text || null,
+      intro_style: introStyle || null,
+    });
+    if (res?.job) {
+      setActiveJob(res.job);
+      if (res.job.intro) {
+        el.introEnabled.checked = Boolean(res.job.intro.enabled);
+        el.introText.value = res.job.intro.text || el.introText.value;
+        if (el.introStyleInput) {
+          el.introStyleInput.value =
+            res.job.intro.style ||
+            res.job.intro.provider?.style ||
+            el.introStyleInput.value;
+        }
+      }
+    }
+    if (el.introRegenerateStatus) {
+      el.introRegenerateStatus.textContent = "Đã regenerate Dẫn thơ & Remix Final.";
+    }
+    await refreshRecentJobs();
+  } catch (err) {
+    if (err.job) setActiveJob(err.job);
+    if (el.introRegenerateStatus) {
+      el.introRegenerateStatus.textContent = `Regenerate lỗi: ${err.message}`;
+    }
     showFormError(err.message);
   } finally {
     setBusy(false);
@@ -1967,9 +2259,125 @@ function renderAuthUser(authInfo) {
   el.authUserBar.classList.remove("hidden");
 }
 
+function openHistoryDrawer() {
+  if (!el.historyDrawer || !el.historyDrawerBackdrop) return;
+  el.historyDrawerBackdrop.classList.remove("hidden");
+  requestAnimationFrame(() => {
+    el.historyDrawerBackdrop.classList.add("is-open");
+    el.historyDrawer.classList.add("is-open");
+  });
+  el.historyDrawer.setAttribute("aria-hidden", "false");
+  el.historyDrawerBtn?.setAttribute("aria-expanded", "true");
+  el.recentSearchInput?.focus?.();
+}
+
+function closeHistoryDrawer() {
+  if (!el.historyDrawer || !el.historyDrawerBackdrop) return;
+  el.historyDrawer.classList.remove("is-open");
+  el.historyDrawerBackdrop.classList.remove("is-open");
+  el.historyDrawer.setAttribute("aria-hidden", "true");
+  el.historyDrawerBtn?.setAttribute("aria-expanded", "false");
+  setTimeout(() => {
+    if (!el.historyDrawer.classList.contains("is-open")) {
+      el.historyDrawerBackdrop.classList.add("hidden");
+    }
+  }, 220);
+}
+
+function syncThemeUi() {
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  if (el.themeToggleBtn) {
+    el.themeToggleBtn.setAttribute("aria-pressed", isDark ? "true" : "false");
+    el.themeToggleBtn.querySelector(".icon-moon")?.classList.toggle("hidden", isDark);
+    el.themeToggleBtn.querySelector(".icon-sun")?.classList.toggle("hidden", !isDark);
+  }
+  syncFinalTransportUi();
+  if (state.takesModule) {
+    renderTakesSection();
+  }
+}
+
+function toggleTheme() {
+  const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+  const next = isDark ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem("short-poem-theme", next);
+  } catch (_) {}
+  syncThemeUi();
+}
+
+function closeAllPopovers(exceptNode = null) {
+  if (el.healthBanner && !el.healthBanner.contains(exceptNode)) {
+    el.healthBanner.classList.remove("is-open");
+    el.healthBanner.querySelector(".health-trigger")?.setAttribute("aria-expanded", "false");
+  }
+  if (el.costPopoverWrap && !el.costPopoverWrap.contains(exceptNode)) {
+    el.costPopoverWrap.classList.remove("is-open");
+    el.costPopoverBtn?.setAttribute("aria-expanded", "false");
+  }
+  if (el.finalMoreWrap && !el.finalMoreWrap.contains(exceptNode)) {
+    el.finalMoreWrap.classList.remove("is-open");
+    el.finalMoreBtn?.setAttribute("aria-expanded", "false");
+  }
+  for (const menu of document.querySelectorAll("details.take-more-menu[open], details.remix-popover[open]")) {
+    if (!menu.contains(exceptNode)) {
+      menu.open = false;
+    }
+  }
+}
+
 async function init() {
   setUnauthorizedHandler(() => {
     window.location.assign("/?error=" + encodeURIComponent("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."));
+  });
+
+  syncThemeUi();
+  syncHeaderJobTitle(null);
+  el.themeToggleBtn?.addEventListener("click", toggleTheme);
+
+  el.historyDrawerBtn?.addEventListener("click", openHistoryDrawer);
+  el.historyDrawerClose?.addEventListener("click", closeHistoryDrawer);
+  el.historyDrawerBackdrop?.addEventListener("click", closeHistoryDrawer);
+
+  el.costPopoverBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const open = el.costPopoverWrap.classList.toggle("is-open");
+    el.costPopoverBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    closeAllPopovers(el.costPopoverWrap);
+  });
+
+  el.finalMoreBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const open = el.finalMoreWrap.classList.toggle("is-open");
+    el.finalMoreBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    closeAllPopovers(el.finalMoreWrap);
+  });
+
+  for (const stopper of document.querySelectorAll('[data-stop-summary="true"]')) {
+    stopper.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+    });
+  }
+
+  document.addEventListener("click", (ev) => {
+    closeAllPopovers(ev.target);
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      closeAllPopovers(null);
+      if (el.historyDrawer?.classList.contains("is-open")) {
+        closeHistoryDrawer();
+      }
+    }
+  });
+
+  el.titleInput?.addEventListener("input", () => {
+    if (!state.activeJobId) syncHeaderJobTitle(null);
+  });
+  el.authorInput?.addEventListener("input", () => {
+    if (!state.activeJobId) syncHeaderJobTitle(null);
   });
   el.poemInput.addEventListener("input", () => {
     updateLineCount();
@@ -2015,6 +2423,14 @@ async function init() {
   el.musicUploadBtn?.addEventListener("click", () => el.musicUploadInput?.click());
   el.musicUploadInput?.addEventListener("change", handleMusicUpload);
   el.musicDeleteBtn?.addEventListener("click", handleMusicDelete);
+  el.introAudioReplaceBtn?.addEventListener("click", () =>
+    el.introAudioReplaceInput?.click(),
+  );
+  el.introAudioReplaceInput?.addEventListener("change", () => {
+    const file = el.introAudioReplaceInput.files?.[0];
+    if (el.introAudioReplaceInput) el.introAudioReplaceInput.value = "";
+    if (file) handleReplaceIntroAudio(file);
+  });
   el.applyGlobalRespell?.addEventListener("change", renderMergedRespellChips);
   el.jobRespellInput?.addEventListener("input", renderMergedRespellChips);
   el.saveGlobalRespellBtn?.addEventListener("click", handleSaveGlobalRespell);
@@ -2029,6 +2445,9 @@ async function init() {
 
   el.suggestRhythmBtn.addEventListener("click", handleSuggestRhythm);
   el.suggestIntroBtn.addEventListener("click", handleSuggestIntro);
+  el.regenerateIntroBtn?.addEventListener("click", () =>
+    runRetryIntro({ source: "form" }),
+  );
   el.previewBtn.addEventListener("click", handlePreview);
   el.renderForm.addEventListener("submit", handleRenderSubmit);
   el.recentRefreshBtn.addEventListener("click", refreshRecentJobs);

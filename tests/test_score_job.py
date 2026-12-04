@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from pipeline.audio import pcm_to_wav_bytes
+from pipeline.cache import TTSCache
 from pipeline.config import Config
 from pipeline.fakes import FakeASRProvider, FakeTTSProvider
 from pipeline.render import run_job
@@ -172,6 +173,73 @@ async def test_score_job_reuses_transcript(tmp_path):
     assert take["asr_status"] == "ok"
     assert take["asr_cost_usd"] == pytest.approx(0.001)
     assert take["asr_attempt_cost_usd"] == 0.0  # lần chấm này không gọi ASR lại
+
+
+async def test_score_job_manual_edit_refreshes_asr_skips_repair_and_never_caches(
+    tmp_path, monkeypatch
+):
+    job = _make_job(tmp_path)
+    manifest_path = job / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["takes"][0].update(
+        {
+            "take_id": "manual-tid",
+            "manual_edit": {
+                "at": "2026-12-02T10:00:00.000Z",
+                "original_file": "take1.pre_edit.wav",
+                "duration_s": 1.5,
+            },
+            "score_status": "stale",
+        }
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    asr_dir = job / "asr"
+    asr_dir.mkdir()
+    (asr_dir / "take1.json").write_text(
+        json.dumps({"text": "TRANSCRIPT CŨ", "words": []}), encoding="utf-8"
+    )
+
+    words = [
+        {"text": "Trăm", "start": 0.0, "end": 0.4},
+        {"text": "năm", "start": 0.4, "end": 0.8},
+    ]
+    asr = FakeASRProvider(transcript=TRANSCRIPT, words=words)
+    repair_calls: list[str] = []
+
+    def tracking_repair(pcm, sample_rate, **kwargs):
+        repair_calls.append("called")
+        return pcm, [], kwargs.get("words") or []
+
+    put_calls: list[str] = []
+    original_put = TTSCache.put
+
+    def tracking_put(self, tid, result, **kwargs):
+        put_calls.append(tid)
+        return original_put(self, tid, result, **kwargs)
+
+    monkeypatch.setattr("pipeline.score_job.repair_take_pauses", tracking_repair)
+    monkeypatch.setattr(TTSCache, "put", tracking_put)
+
+    await score_job(
+        job,
+        asr_provider=asr,
+        voice_entry={"f0_band": [150, 260]},
+        thresholds=load_thresholds(),
+        compute_lufs=False,
+        cache=TTSCache(tmp_path / "cache"),
+    )
+
+    assert len(asr.calls) == 1  # bỏ qua asr/take1.json cũ, gọi lại trên audio đã sửa
+    assert repair_calls == []  # pause repair tắt cho Take sửa tay
+    assert "manual-tid" not in put_calls  # không ghi audio sửa tay vào cache dùng chung
+
+    saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+    take = saved["takes"][0]
+    assert take["transcript"]["text"] == TRANSCRIPT
+    assert take["score_status"] == "ok"
+    assert take["manual_edit"]["original_file"] == "take1.pre_edit.wav"
+    assert take["manual_edit"]["at"] == "2026-12-02T10:00:00.000Z"
+    assert take["score"]["metrics"]["pause_repair"] == []
 
 
 async def test_score_job_cost_log_records_asr_attempts(tmp_path):

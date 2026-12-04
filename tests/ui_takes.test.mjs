@@ -655,6 +655,96 @@ test("renderTakesPanel reuses cached waveform peaks across rebuilds", async () =
   assert.equal(fetched.filter((requested) => requested === url).length, 1);
 });
 
+test("renderTakesPanel surfaces manual audio edit actions, stale note, and cache-busts audio", async () => {
+  const doc = createMockDocument();
+  const container = doc.createElement("div");
+  const job = makeSampleJob();
+  job.updated_at = "2026-12-02T10:00:00.000Z";
+  job.takes[0] = {
+    ...job.takes[0],
+    manual_edit: {
+      at: "2026-12-02T10:00:00.000Z",
+      original_file: "take1.pre_edit.wav",
+      duration_s: 4.2,
+    },
+    score_status: "stale",
+  };
+  const uploaded = [];
+
+  class FakeAudioContext {
+    async decodeAudioData() {
+      return {
+        duration: 1.0,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array([0.1, -0.5, 0.8]),
+      };
+    }
+    async close() {}
+  }
+
+  renderTakesPanel(container, {
+    job,
+    presets: [],
+    busy: false,
+    onReplaceTakeAudio: (takeIndex, file) => uploaded.push({ takeIndex, file }),
+    waveformDeps: {
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+          return new ArrayBuffer(8);
+        },
+      }),
+      AudioContextCtor: FakeAudioContext,
+      binCount: 4,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  const cards = findAll(container, (el) => el.getAttribute("data-role") === "take-card");
+  assert.match(cards[0].textContent, /Đã sửa tay/);
+  assert.ok(
+    getTakeStatusBadge(job.takes[0], job).badges.some((b) => b.label === "Đã sửa tay")
+  );
+
+  const staleNote = findOne(
+    cards[0],
+    (el) => el.getAttribute("data-role") === "take-stale-note"
+  );
+  assert.ok(staleNote);
+  assert.match(staleNote.textContent, /Score cũ — audio đã sửa tay/);
+
+  const download = findOne(
+    cards[0],
+    (el) => el.getAttribute("data-role") === "download-take-audio"
+  );
+  assert.equal(
+    download.getAttribute("href"),
+    "/api/jobs/job-abc123/files/take1.wav?v=2026-12-02T10%3A00%3A00.000Z"
+  );
+  assert.equal(download.getAttribute("download"), "job-abc123-take1.wav");
+
+  const audio = findOne(cards[0], (el) => el.tagName === "AUDIO");
+  assert.equal(
+    audio.src,
+    "/api/jobs/job-abc123/files/take1.wav?v=2026-12-02T10%3A00%3A00.000Z"
+  );
+
+  const replaceBtn = findOne(
+    cards[0],
+    (el) => el.getAttribute("data-role") === "replace-take-audio"
+  );
+  assert.ok(replaceBtn);
+  const replaceInput = findOne(
+    cards[0],
+    (el) => el.getAttribute("data-role") === "replace-take-input"
+  );
+  const file = { name: "edited.wav" };
+  replaceInput.files = [file];
+  replaceInput.dispatchEvent({ type: "change" });
+  assert.deepEqual(uploaded, [{ takeIndex: 0, file }]);
+});
+
 test("renderTakesPanel disables append button when at takes_max or busy", () => {
   const doc = createMockDocument();
   const container = doc.createElement("div");

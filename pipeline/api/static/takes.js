@@ -1,4 +1,9 @@
-import { needsScoreRetry } from "./core.js";
+import {
+  cacheBustedUrl,
+  isManualScoreStale,
+  manualAudioDownloadName,
+  needsScoreRetry,
+} from "./core.js";
 import { drawWaveformCanvas, loadAndDrawWaveform } from "./waveform.js";
 
 const BREAKDOWN_METRICS = [
@@ -143,6 +148,10 @@ export function getTakeStatusBadge(take, job) {
     }
   }
 
+  if (take && take.manual_edit) {
+    badges.push({ kind: "manual", label: "Đã sửa tay" });
+  }
+
   const primary = badges[0] || { kind: "pending", label: "Chờ chấm" };
   return {
     kind: primary.kind,
@@ -242,6 +251,16 @@ function resolveMusicSelection(musicTracks, job) {
   return { selected, options };
 }
 
+function getTakeWaveStyle(doc, waveformDeps) {
+  const isDark = doc?.documentElement?.getAttribute?.("data-theme") === "dark";
+  return {
+    background: "transparent",
+    color: isDark ? "#52525B" : "#C4C0B5",
+    playedColor: isDark ? "#F59E0B" : "#D97706",
+    ...(waveformDeps?.style || {}),
+  };
+}
+
 function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendTakes, onRetryScore }) {
   const takes = Array.isArray(job?.takes) ? job.takes : [];
   const maxTakes = Number(job?.takes_max ?? presets?.takes?.max ?? DEFAULT_MAX_TAKES);
@@ -252,8 +271,21 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
 
   const toolbar = createEl(doc, "div", { className: "takes-toolbar", "data-role": "takes-toolbar" });
 
-  // Preset mix + Nhạc nền + Remix (0đ TTS)
+  // Popover "Tinh chỉnh Mix / Remix ▾" (gọn gàng, tránh lặp lại rối mắt với cột trái)
+  const remixPopover = createEl(doc, "details", {
+    className: "remix-popover",
+    "data-role": "remix-popover",
+  });
+  const remixSummary = createEl(
+    doc,
+    "summary",
+    { className: "btn btn-secondary btn-sm" },
+    "Tinh chỉnh Mix / Remix ▾"
+  );
+  const remixPanel = createEl(doc, "div", { className: "remix-popover-panel" });
+
   const mixGroup = createEl(doc, "div", { className: "takes-mix-group" });
+  const mixField = createEl(doc, "div", { className: "takes-mix-field" });
   const mixLabel = createEl(doc, "label", { className: "takes-label" }, "Preset mix");
   const mixSelect = createEl(doc, "select", {
     className: "takes-select",
@@ -397,17 +429,37 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
     }
   });
 
-  mixGroup.appendChild(mixLabel);
-  mixGroup.appendChild(mixSelect);
+  mixField.appendChild(mixLabel);
+  mixField.appendChild(mixSelect);
+  mixGroup.appendChild(mixField);
+
   if (musicSelect) {
-    mixGroup.appendChild(musicSelect);
+    const musicField = createEl(doc, "div", { className: "takes-mix-field" });
+    musicField.appendChild(createEl(doc, "label", { className: "takes-label" }, "Nhạc nền"));
+    musicField.appendChild(musicSelect);
+    mixGroup.appendChild(musicField);
   }
-  mixGroup.appendChild(introDelayLabel);
-  mixGroup.appendChild(introDelayInput);
-  mixGroup.appendChild(outroTailLabel);
-  mixGroup.appendChild(outroTailInput);
-  mixGroup.appendChild(remixBtn);
-  toolbar.appendChild(mixGroup);
+
+  const introPadField = createEl(doc, "div", { className: "takes-mix-field" });
+  introPadField.appendChild(introDelayLabel);
+  introPadField.appendChild(introDelayInput);
+  mixGroup.appendChild(introPadField);
+
+  const outroPadField = createEl(doc, "div", { className: "takes-mix-field" });
+  outroPadField.appendChild(outroTailLabel);
+  outroPadField.appendChild(outroTailInput);
+  mixGroup.appendChild(outroPadField);
+
+  const mixActions = createEl(doc, "div", { className: "takes-mix-actions" });
+  mixActions.appendChild(remixBtn);
+  mixGroup.appendChild(mixActions);
+
+  remixPanel.appendChild(mixGroup);
+  remixPopover.appendChild(remixSummary);
+  remixPopover.appendChild(remixPanel);
+  toolbar.appendChild(remixPopover);
+
+  const toolbarRight = createEl(doc, "div", { className: "takes-toolbar-right" });
 
   // Chấm lại Score (tái sử dụng transcript sẵn có hoặc ép gọi lại ASR)
   if (typeof onRetryScore === "function" || needsScoreRetry(job)) {
@@ -440,7 +492,7 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
     });
     scoreGroup.appendChild(scoreBtn);
     scoreGroup.appendChild(forceLabel);
-    toolbar.appendChild(scoreGroup);
+    toolbarRight.appendChild(scoreGroup);
   }
 
   // Append takes
@@ -488,7 +540,8 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
 
   appendGroup.appendChild(countInput);
   appendGroup.appendChild(appendBtn);
-  toolbar.appendChild(appendGroup);
+  toolbarRight.appendChild(appendGroup);
+  toolbar.appendChild(toolbarRight);
 
   return {
     toolbar,
@@ -498,11 +551,12 @@ function buildToolbar(doc, { job, presets, musicTracks, busy, onRemix, onAppendT
   };
 }
 
-function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, getPadding, waveformDeps }) {
+function buildTakeCard(doc, { take, job, busy, onSelectTake, onReplaceTakeAudio, getMixPreset, getMusicPath, getPadding, waveformDeps }) {
   const jobBusy = Boolean(busy || (job && BUSY_JOB_STATES.has(job.state)));
   const badge = getTakeStatusBadge(take, job);
   const scoreInfo = formatScoreBreakdown(take);
   const takeNumber = Number(take.index ?? 0) + 1;
+  const playableUrl = cacheBustedUrl(take.audio_url, job?.updated_at);
 
   const cardClasses = ["take-card"];
   if (badge.isSelected) cardClasses.push("is-selected");
@@ -519,7 +573,8 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
 
   // Header
   const header = createEl(doc, "header", { className: "take-card-header" });
-  header.appendChild(createEl(doc, "h3", { className: "take-title" }, `Take ${takeNumber}`));
+  const headerLeft = createEl(doc, "div", { className: "take-header-left" });
+  headerLeft.appendChild(createEl(doc, "h3", { className: "take-title" }, `Take ${takeNumber}`));
 
   const badgeWrap = createEl(doc, "div", { className: "take-badges" });
   for (const b of badge.badges) {
@@ -532,7 +587,8 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
       )
     );
   }
-  header.appendChild(badgeWrap);
+  headerLeft.appendChild(badgeWrap);
+  header.appendChild(headerLeft);
   header.appendChild(
     createEl(doc, "span", { className: "take-total-score", "data-role": "take-score-total" }, `Score: ${scoreInfo.totalText}`)
   );
@@ -546,7 +602,7 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
     "data-role": "take-play-btn",
     "aria-label": `Phát Take ${takeNumber}`,
     "aria-pressed": "false",
-    disabled: !take.audio_url,
+    disabled: !playableUrl,
   });
   playBtn.appendChild(createEl(doc, "span", { className: "play-glyph", "aria-hidden": "true" }));
 
@@ -556,9 +612,9 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
     "data-role": "waveform-canvas",
     width: "280",
     height: "44",
-    tabindex: take.audio_url ? "0" : "-1",
+    tabindex: playableUrl ? "0" : "-1",
     role: "slider",
-    "aria-disabled": take.audio_url ? undefined : "true",
+    "aria-disabled": playableUrl ? undefined : "true",
     "aria-label": `Tua Take ${takeNumber}`,
     "aria-valuemin": "0",
     "aria-valuemax": "100",
@@ -588,15 +644,10 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
     preload: "metadata",
     tabindex: "-1",
     "aria-hidden": "true",
-    src: take.audio_url || "",
+    src: playableUrl || "",
   });
 
-  const waveStyle = {
-    background: "#0b0c0e",
-    color: "#525866",
-    playedColor: "#f59e0b",
-    ...(waveformDeps?.style || {}),
-  };
+  const waveStyle = getTakeWaveStyle(doc, waveformDeps);
 
   const takeDuration = () => {
     if (Number.isFinite(audio.duration) && audio.duration > 0) return audio.duration;
@@ -605,9 +656,9 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
   };
 
   let cachedPeaks = null;
-  if (take.audio_url) {
+  if (playableUrl) {
     loadCachedWaveform({
-      audioUrl: take.audio_url,
+      audioUrl: playableUrl,
       canvas,
       durationHint: take.duration_s,
       binCount: waveformDeps?.binCount,
@@ -725,6 +776,47 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
 
   card.appendChild(audio);
 
+  // Take bị thay audio tay: Score cũ không còn đại diện cho file đang phát.
+  if (isManualScoreStale(take)) {
+    card.appendChild(
+      createEl(
+        doc,
+        "p",
+        { className: "take-stale-note", "data-role": "take-stale-note" },
+        "Score cũ — audio đã sửa tay"
+      )
+    );
+  }
+
+  // Collapsible 6-metric Score breakdown + Deduction notes (mặc định thu gọn)
+  const scoreDetails = createEl(doc, "details", {
+    className: "take-score-details",
+    "data-role": "take-score-details",
+  });
+  const summaryParts = [];
+  const cerItem = scoreInfo.items.find((i) => i.key === "cer");
+  const pauseItem = scoreInfo.items.find((i) => i.key === "pauses");
+  const pitchItem = scoreInfo.items.find((i) => i.key === "pitch");
+  if (cerItem?.detail) summaryParts.push(`CER ${cerItem.detail}`);
+  if (pauseItem?.detail) summaryParts.push(`Pause ${pauseItem.detail}`);
+  if (pitchItem?.detail) summaryParts.push(pitchItem.detail);
+  if (scoreInfo.notes.length > 0) {
+    summaryParts.push(`${scoreInfo.notes.length} ghi chú`);
+  }
+  const summaryText =
+    summaryParts.length > 0
+      ? summaryParts.join(" · ")
+      : scoreInfo.unscored
+        ? "Chưa có dữ liệu ASR"
+        : "6 tiêu chí kỹ thuật";
+
+  const scoreSummary = createEl(doc, "summary", { className: "take-score-summary" });
+  scoreSummary.appendChild(createEl(doc, "span", { className: "take-score-summary-meta" }, summaryText));
+  scoreSummary.appendChild(createEl(doc, "span", { className: "take-score-summary-cta" }, "Xem chi tiết chấm điểm ▾"));
+  scoreDetails.appendChild(scoreSummary);
+
+  const scoreDetailsBody = createEl(doc, "div", { className: "take-score-details-body" });
+
   // 6-metric Score breakdown
   const breakdownList = createEl(doc, "div", {
     className: "score-breakdown",
@@ -758,7 +850,7 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
 
     breakdownList.appendChild(row);
   }
-  card.appendChild(breakdownList);
+  scoreDetailsBody.appendChild(breakdownList);
 
   // Deduction notes
   if (scoreInfo.notes.length > 0) {
@@ -766,10 +858,13 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
     for (const note of scoreInfo.notes) {
       notesList.appendChild(createEl(doc, "li", { className: "score-note" }, note));
     }
-    card.appendChild(notesList);
+    scoreDetailsBody.appendChild(notesList);
   }
 
-  // Override button
+  scoreDetails.appendChild(scoreDetailsBody);
+  card.appendChild(scoreDetails);
+
+  // Override button + Menu "⋯" cho tải/thay audio gốc
   const footer = createEl(doc, "footer", { className: "take-card-footer" });
   const selectBtn = createEl(
     doc,
@@ -792,6 +887,73 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
     }
   });
   footer.appendChild(selectBtn);
+
+  const moreMenu = createEl(doc, "details", {
+    className: "take-more-menu",
+    "data-role": "take-more-menu",
+  });
+  moreMenu.appendChild(
+    createEl(
+      doc,
+      "summary",
+      { className: "btn btn-ghost btn-sm", "aria-label": `Tuỳ chọn khác Take ${takeNumber}` },
+      "⋯"
+    )
+  );
+  const manualGroup = createEl(doc, "div", { className: "take-more-popover" });
+  if (take.audio_url) {
+    manualGroup.appendChild(
+      createEl(
+        doc,
+        "a",
+        {
+          className: "dropdown-item",
+          "data-role": "download-take-audio",
+          href: playableUrl,
+          download: manualAudioDownloadName(job?.job_id, {
+            kind: "take",
+            takeIndex: take.index,
+          }),
+        },
+        "Tải audio gốc"
+      )
+    );
+  }
+  const replaceBtn = createEl(
+    doc,
+    "button",
+    {
+      type: "button",
+      className: "dropdown-item",
+      "data-role": "replace-take-audio",
+      disabled: jobBusy || !take.audio_url,
+    },
+    "Thay audio"
+  );
+  const replaceInput = createEl(doc, "input", {
+    type: "file",
+    className: "visually-hidden",
+    "data-role": "replace-take-input",
+    accept: ".wav,.mp3,audio/wav,audio/mpeg",
+    tabindex: "-1",
+    "aria-hidden": "true",
+  });
+  replaceBtn.addEventListener("click", () => {
+    if (replaceBtn.disabled) return;
+    if (typeof replaceInput.click === "function") replaceInput.click();
+  });
+  replaceInput.addEventListener("change", () => {
+    const file = replaceInput.files && replaceInput.files[0];
+    replaceInput.value = "";
+    if (file && typeof onReplaceTakeAudio === "function") {
+      onReplaceTakeAudio(take.index, file);
+    }
+  });
+  manualGroup.appendChild(replaceBtn);
+  manualGroup.appendChild(replaceInput);
+  moreMenu.appendChild(manualGroup);
+  footer.appendChild(moreMenu);
+
   card.appendChild(footer);
 
   return card;
@@ -812,7 +974,7 @@ function buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMu
  */
 export function renderTakesPanel(
   container,
-  { job, presets = [], musicTracks = [], busy = false, onSelectTake, onRemix, onAppendTakes, onRetryScore, waveformDeps } = {}
+  { job, presets = [], musicTracks = [], busy = false, onSelectTake, onReplaceTakeAudio, onRemix, onAppendTakes, onRetryScore, waveformDeps } = {}
 ) {
   if (!container) return;
   const doc = container.ownerDocument || globalThis.document;
@@ -859,7 +1021,7 @@ export function renderTakesPanel(
   } else {
     for (const take of takes) {
       grid.appendChild(
-        buildTakeCard(doc, { take, job, busy, onSelectTake, getMixPreset, getMusicPath, getPadding, waveformDeps })
+        buildTakeCard(doc, { take, job, busy, onSelectTake, onReplaceTakeAudio, getMixPreset, getMusicPath, getPadding, waveformDeps })
       );
     }
   }

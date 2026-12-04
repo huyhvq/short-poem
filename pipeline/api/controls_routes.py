@@ -25,6 +25,8 @@ from ..controls import (
     job_preview,
     preview_poem,
     remix_job,
+    replace_intro_audio,
+    replace_take_audio,
     retry_intro_and_mix,
     retry_score_and_mix,
     select_take,
@@ -34,6 +36,11 @@ from ..controls import (
 )
 from ..intro import IntroJobError, IntroSuggestionError
 from ..jobstore import JobStore
+from ..manual_audio import (
+    MAX_UPLOAD_BYTES as MAX_AUDIO_UPLOAD_BYTES,
+    AudioEditError,
+    AudioTooLargeError,
+)
 from ..mix import MixPresetError, validate_padding_sec
 from ..music import (
     MAX_MUSIC_UPLOAD_BYTES,
@@ -265,6 +272,10 @@ def _raise_http(exc: Exception, *, request: Request | None = None, job_id: str |
             except Exception:  # noqa: BLE001 - payload lỗi không che lỗi gốc
                 pass
         raise HTTPException(status_code=code, detail=detail) from exc
+    if isinstance(exc, AudioTooLargeError):
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    if isinstance(exc, AudioEditError):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if isinstance(exc, (KeyError, ValueError)):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     raise exc
@@ -290,7 +301,38 @@ def _resolve_job_music(
     return manifest_value, disk_path
 
 
-def _extract_uploaded_music(content_type: str, raw_body: bytes) -> tuple[str, bytes]:
+_MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+
+
+async def _read_upload_body(request: Request, max_bytes: int) -> bytes:
+    """Đọc raw multipart body với trần `max_bytes` + overhead header."""
+    limit = max_bytes + _MULTIPART_OVERHEAD_BYTES
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"file upload vượt quá giới hạn {max_bytes // (1024 * 1024)} MB",
+                )
+        except ValueError:
+            pass
+    raw_body = await request.body()
+    if len(raw_body) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"file upload vượt quá giới hạn {max_bytes // (1024 * 1024)} MB",
+        )
+    return raw_body
+
+
+def _extract_uploaded_part(
+    content_type: str,
+    raw_body: bytes,
+    *,
+    max_bytes: int,
+    kind: str,
+) -> tuple[str, bytes]:
     if "multipart/form-data" not in content_type.lower():
         raise HTTPException(
             status_code=400, detail="cần multipart/form-data với field `file`"
@@ -307,18 +349,30 @@ def _extract_uploaded_music(content_type: str, raw_body: bytes) -> tuple[str, by
             if part.get_param("name", header="content-disposition") == "file":
                 break
     if chosen is None:
-        raise HTTPException(status_code=400, detail="thiếu file nhạc upload")
+        raise HTTPException(status_code=400, detail=f"thiếu file {kind} upload")
 
     filename = chosen.get_filename() or ""
     payload = chosen.get_payload(decode=True)
     if not payload:
-        raise HTTPException(status_code=400, detail="file nhạc upload rỗng")
-    if len(payload) > MAX_MUSIC_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail=f"file {kind} upload rỗng")
+    if len(payload) > max_bytes:
         raise HTTPException(
             status_code=413,
-            detail=f"file nhạc vượt quá giới hạn {MAX_MUSIC_UPLOAD_BYTES // (1024 * 1024)} MB",
+            detail=f"file {kind} vượt quá giới hạn {max_bytes // (1024 * 1024)} MB",
         )
     return filename, payload
+
+
+def _extract_uploaded_music(content_type: str, raw_body: bytes) -> tuple[str, bytes]:
+    return _extract_uploaded_part(
+        content_type, raw_body, max_bytes=MAX_MUSIC_UPLOAD_BYTES, kind="nhạc"
+    )
+
+
+def _extract_uploaded_audio(content_type: str, raw_body: bytes) -> tuple[str, bytes]:
+    return _extract_uploaded_part(
+        content_type, raw_body, max_bytes=MAX_AUDIO_UPLOAD_BYTES, kind="audio"
+    )
 
 
 # ---------------------------------------------------------------- preview (0đ) & Respell
@@ -496,6 +550,29 @@ async def post_intro_retry(job_id: str, body: IntroRetryRequest, request: Reques
     return {"job": _job_payload(request, job_id, manifest)}
 
 
+@router.post("/jobs/{job_id}/intro/audio")
+async def post_intro_audio(job_id: str, request: Request):
+    """Thay `intro.wav` bằng file người dùng sửa tay (multipart field `file`)."""
+    state = _state(request)
+    job_dir = _job_dir(request, job_id)
+    manifest_before = JobStore(job_dir).read()
+    _music_manifest, disk_music = _resolve_job_music(state, manifest_before, None)
+    raw_body = await _read_upload_body(request, MAX_AUDIO_UPLOAD_BYTES)
+    filename, payload = _extract_uploaded_audio(
+        request.headers.get("content-type", ""), raw_body
+    )
+    try:
+        manifest = await replace_intro_audio(
+            job_dir,
+            data=payload,
+            filename=filename,
+            music_path=disk_music,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_http(exc, request=request, job_id=job_id)
+    return {"job": _job_payload(request, job_id, manifest)}
+
+
 # ---------------------------------------------------------------- Takes, Score, Remix & Delete Job
 
 
@@ -524,6 +601,30 @@ async def post_append_takes(job_id: str, body: AppendTakesRequest, request: Requ
     except Exception as exc:  # noqa: BLE001
         _raise_http(exc, request=request, job_id=job_id)
     return {"job": _job_payload(request, job_id, updated)}
+
+
+@router.post("/jobs/{job_id}/takes/{take_index}/audio")
+async def post_take_audio(job_id: str, take_index: int, request: Request):
+    """Thay `takeN.wav` bằng file người dùng sửa tay (multipart field `file`)."""
+    state = _state(request)
+    job_dir = _job_dir(request, job_id)
+    manifest_before = JobStore(job_dir).read()
+    _music_manifest, disk_music = _resolve_job_music(state, manifest_before, None)
+    raw_body = await _read_upload_body(request, MAX_AUDIO_UPLOAD_BYTES)
+    filename, payload = _extract_uploaded_audio(
+        request.headers.get("content-type", ""), raw_body
+    )
+    try:
+        manifest = await replace_take_audio(
+            job_dir,
+            take_index=take_index,
+            data=payload,
+            filename=filename,
+            music_path=disk_music,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_http(exc, request=request, job_id=job_id)
+    return {"job": _job_payload(request, job_id, manifest)}
 
 
 @router.post("/jobs/{job_id}/select")

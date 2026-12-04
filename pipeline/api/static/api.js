@@ -95,10 +95,10 @@ export function getMusicTracks() {
   return requestJson("/api/music", { method: "GET" });
 }
 
-export async function uploadMusicTrack(file) {
+async function uploadMultipart(url, file) {
   const form = new FormData();
   form.append("file", file);
-  const response = await fetch("/api/music", {
+  const response = await fetch(url, {
     method: "POST",
     body: form,
   });
@@ -117,6 +117,24 @@ export async function uploadMusicTrack(file) {
     throw new ApiError(response.status, parsed.message, parsed.job);
   }
   return body;
+}
+
+export function uploadMusicTrack(file) {
+  return uploadMultipart("/api/music", file);
+}
+
+export function uploadTakeAudio(jobId, takeIndex, file) {
+  return uploadMultipart(
+    `/api/jobs/${encodeURIComponent(jobId)}/takes/${Number(takeIndex)}/audio`,
+    file,
+  );
+}
+
+export function uploadIntroAudio(jobId, file) {
+  return uploadMultipart(
+    `/api/jobs/${encodeURIComponent(jobId)}/intro/audio`,
+    file,
+  );
 }
 
 export function deleteMusicTrack(filename) {

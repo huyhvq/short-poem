@@ -12,12 +12,25 @@ import shutil
 from pathlib import Path
 
 from .intro import IntroSuggestionError, retry_intro, suggest_intro
+from .audio import pcm_to_wav_bytes, wav_duration_s
 from .jobstore import (
     JobStore,
     ManifestError,
     cost_breakdown,
     infer_state,
     new_stage,
+    stage_finished,
+    utc_now,
+)
+from .manual_audio import (
+    CANONICAL_CHANNELS,
+    CANONICAL_SAMPLE_RATE,
+    CANONICAL_SAMPWIDTH,
+    atomic_write_bytes,
+    backup_original,
+    decode_to_canonical_pcm,
+    intro_audio_filename,
+    take_audio_filename,
 )
 from .mix import mix_job, validate_padding_sec
 from .preview import build_preview
@@ -850,6 +863,170 @@ async def retry_intro_and_mix(
         except Exception:
             # Lỗi mix đã ghi vào stage mix; Dẫn thơ/Take vẫn được giữ.
             pass
+    return store.read()
+
+
+def _write_edited_audio(
+    job_dir: Path,
+    audio_name: str,
+    data: bytes,
+    filename: str,
+    ffmpeg: str,
+) -> tuple[float, str]:
+    """Decode + backup + ghi đè file canonical (chạy trong thread để không chặn SSE)."""
+    pcm = decode_to_canonical_pcm(data, filename=filename, ffmpeg=ffmpeg)
+    duration = wav_duration_s(
+        pcm, CANONICAL_SAMPLE_RATE, CANONICAL_CHANNELS, CANONICAL_SAMPWIDTH
+    )
+    backup_name = backup_original(job_dir, audio_name)
+    atomic_write_bytes(
+        job_dir / audio_name,
+        pcm_to_wav_bytes(
+            pcm, CANONICAL_SAMPLE_RATE, CANONICAL_CHANNELS, CANONICAL_SAMPWIDTH
+        ),
+    )
+    return duration, backup_name
+
+
+async def _remix_after_manual_edit(
+    store: JobStore,
+    job_dir: Path,
+    *,
+    take_index: int | None = None,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> None:
+    """Remix Final sau khi sửa audio; mix lỗi giữ Takes và để stage mix tự ghi lỗi."""
+    manifest = store.read()
+    takes = manifest.get("takes") or []
+    if not takes:
+        return
+    selected = manifest.get("selected_take")
+    if selected is None:
+        if len(takes) != 1:
+            return
+        selected = int(takes[0]["index"])
+    else:
+        selected = int(selected)
+    if take_index is not None and selected != int(take_index):
+        return
+    try:
+        await asyncio.to_thread(
+            mix_job,
+            job_dir,
+            preset=manifest.get("mix_preset"),
+            music_path=music_path,
+            take_index=selected,
+            intro_delay_sec=manifest.get("intro_delay_sec"),
+            outro_tail_sec=manifest.get("outro_tail_sec"),
+            ffmpeg=ffmpeg,
+        )
+    except Exception:
+        # mix_job đã ghi stage mix failed; Take/Dẫn thơ vừa sửa vẫn được giữ.
+        pass
+
+
+async def replace_take_audio(
+    job_dir: Path | str,
+    *,
+    take_index: int,
+    data: bytes,
+    filename: str,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> dict:
+    """Thay `takeN.wav` bằng audio người dùng sửa tay, backup bản gốc lần đầu, remix nếu đang chọn."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+    take_index = int(take_index)
+    take = next(
+        (
+            item
+            for item in manifest.get("takes") or []
+            if int(item["index"]) == take_index
+        ),
+        None,
+    )
+    if take is None:
+        raise ControlsError(f"Job {job_dir} không có Take index {take_index}.")
+
+    audio_name = take_audio_filename(take_index)
+    duration, backup_name = await asyncio.to_thread(
+        _write_edited_audio, job_dir, audio_name, data, filename, ffmpeg
+    )
+
+    def apply(current: dict) -> dict:
+        for item in current.get("takes") or []:
+            if int(item["index"]) == take_index:
+                item["audio"] = audio_name
+                item["manual_edit"] = {
+                    "at": utc_now(),
+                    "original_file": backup_name,
+                    "duration_s": duration,
+                }
+                item["duration_s"] = duration
+                # Score cũ vẫn giữ để đối chiếu, nhưng UI phải báo là đã lỗi thời.
+                item["score_status"] = "stale"
+        current["state"] = infer_state(current)
+        return current
+
+    store.update(apply)
+    await _remix_after_manual_edit(
+        store, job_dir, take_index=take_index, music_path=music_path, ffmpeg=ffmpeg
+    )
+    return store.read()
+
+
+async def replace_intro_audio(
+    job_dir: Path | str,
+    *,
+    data: bytes,
+    filename: str,
+    music_path: Path | str | None = None,
+    ffmpeg: str = "ffmpeg",
+) -> dict:
+    """Thay `intro.wav` bằng audio người dùng sửa tay rồi remix Final (không gọi TTS)."""
+    job_dir = Path(job_dir)
+    store, manifest = _read_manifest(job_dir)
+    _ensure_idle(manifest, job_dir)
+
+    audio_name = intro_audio_filename()
+    duration, backup_name = await asyncio.to_thread(
+        _write_edited_audio, job_dir, audio_name, data, filename, ffmpeg
+    )
+
+    def apply(current: dict) -> dict:
+        intro = dict(current.get("intro") or {})
+        intro.update(
+            {
+                "enabled": True,
+                "audio": audio_name,
+                "manual_edit": {
+                    "at": utc_now(),
+                    "original_file": backup_name,
+                    "duration_s": duration,
+                },
+                "duration_s": duration,
+            }
+        )
+        current["intro"] = intro
+        # Audio sửa tay thay thế Dẫn thơ TTS lỗi: đánh dấu stage intro đã xong.
+        stage_finished(current, "intro")
+        current["errors"] = [
+            error
+            for error in current.get("errors") or []
+            if error.get("stage") != "intro"
+        ]
+        current["state"] = infer_state(current)
+        return current
+
+    store.update(apply)
+    updated = store.read()
+    if updated.get("takes"):
+        await _remix_after_manual_edit(
+            store, job_dir, music_path=music_path, ffmpeg=ffmpeg
+        )
     return store.read()
 
 

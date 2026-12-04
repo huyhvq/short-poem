@@ -6,6 +6,8 @@ import {
   STAGE_META,
   applySseEvent,
   buildRenderPayload,
+  cacheBustedUrl,
+  canRegenerateIntro,
   classifyErrorMessage,
   collectJobDiagnostics,
   countPoemLines,
@@ -15,12 +17,43 @@ import {
   formatPauseKind,
   formatRespellLines,
   formatUsd,
+  isManualScoreStale,
   isTerminalJobEvent,
+  manualAudioDownloadName,
   mergeRespellEntries,
   needsScoreRetry,
   parseRespellLines,
   progressFromJob,
+  resolveFinalRawDownloads,
 } from "../pipeline/api/static/core.js";
+
+test("cacheBustedUrl, manualAudioDownloadName, and isManualScoreStale serve manual audio edits", () => {
+  assert.equal(
+    cacheBustedUrl("/api/jobs/job-1/files/take1.wav", "2026-12-02T00:00:00.000Z"),
+    "/api/jobs/job-1/files/take1.wav?v=2026-12-02T00%3A00%3A00.000Z",
+  );
+  assert.equal(
+    cacheBustedUrl("/api/jobs/job-1/files/take1.wav?x=1", "v2"),
+    "/api/jobs/job-1/files/take1.wav?x=1&v=v2",
+  );
+  assert.equal(cacheBustedUrl("/api/jobs/job-1/files/take1.wav", ""), "/api/jobs/job-1/files/take1.wav");
+  assert.equal(cacheBustedUrl("", "v2"), "");
+
+  assert.equal(
+    manualAudioDownloadName("job-abc123", { kind: "take", takeIndex: 0 }),
+    "job-abc123-take1.wav",
+  );
+  assert.equal(
+    manualAudioDownloadName("job-abc123", { kind: "intro" }),
+    "job-abc123-intro.wav",
+  );
+
+  const edited = { manual_edit: { at: "t" }, score_status: "stale" };
+  assert.equal(isManualScoreStale(edited), true);
+  assert.equal(isManualScoreStale({ ...edited, score_status: "ok" }), false);
+  assert.equal(isManualScoreStale({ score_status: "stale" }), false);
+  assert.equal(isManualScoreStale(null), false);
+});
 
 test("countPoemLines counts non-empty lines only", () => {
   assert.equal(countPoemLines(""), 0);
@@ -413,4 +446,74 @@ test("buildRenderPayload validates and includes intro_delay_sec and outro_tail_s
     withIntroStyle.payload.intro_style,
     "Warm intimate Northern Hanoi narration.",
   );
+});
+
+test("canRegenerateIntro checks idle job with takes", () => {
+  assert.equal(canRegenerateIntro(null), false);
+  assert.equal(canRegenerateIntro({ state: "done", takes: [] }), false);
+  assert.equal(
+    canRegenerateIntro({ state: "running", takes: [{ index: 0 }] }),
+    false,
+  );
+  assert.equal(
+    canRegenerateIntro({ state: "queued", takes: [{ index: 0 }] }),
+    false,
+  );
+  assert.equal(
+    canRegenerateIntro({ state: "done", takes: [{ index: 0 }] }, true),
+    false,
+  );
+  assert.equal(
+    canRegenerateIntro({
+      state: "done",
+      intro: { enabled: false },
+      takes: [{ index: 0 }],
+    }),
+    true,
+  );
+  assert.equal(
+    canRegenerateIntro({ state: "failed", takes: [{ index: 0 }] }),
+    true,
+  );
+});
+
+test("resolveFinalRawDownloads resolves intro and selected take raw links", () => {
+  assert.deepEqual(resolveFinalRawDownloads(null), {
+    introUrl: null,
+    introFilename: "",
+    takeUrl: null,
+    takeFilename: "",
+    takeDisplayIndex: null,
+  });
+
+  const job = {
+    job_id: "job-123",
+    selected_take: 1,
+    urls: { intro: "/api/jobs/job-123/files/intro.wav" },
+    takes: [
+      { index: 0, audio_url: "/api/jobs/job-123/files/take1.wav" },
+      { index: 1, audio_url: "/api/jobs/job-123/files/take2.wav" },
+    ],
+  };
+  assert.deepEqual(resolveFinalRawDownloads(job), {
+    introUrl: "/api/jobs/job-123/files/intro.wav",
+    introFilename: "job-123-intro.wav",
+    takeUrl: "/api/jobs/job-123/files/take2.wav",
+    takeFilename: "job-123-take2.wav",
+    takeDisplayIndex: 2,
+  });
+
+  const noIntro = {
+    job_id: "job-123",
+    selected_take: 0,
+    urls: {},
+    takes: [{ index: 0, audio_url: "/api/jobs/job-123/files/take1.wav" }],
+  };
+  assert.deepEqual(resolveFinalRawDownloads(noIntro), {
+    introUrl: null,
+    introFilename: "",
+    takeUrl: "/api/jobs/job-123/files/take1.wav",
+    takeFilename: "job-123-take1.wav",
+    takeDisplayIndex: 1,
+  });
 });

@@ -529,3 +529,86 @@ def test_preview_rejects_invalid_angle_tags_and_oversized_poem_400(make_client):
             json={"poem": "\n".join(f"Dòng {i}" for i in range(1, 34))},
         )
         assert too_long.status_code == 400
+
+
+@requires_ffmpeg
+def test_regenerate_intro_on_job_without_intro_preserves_takes_mix_and_raw_downloads(
+    make_client, tmp_path
+):
+    with make_client() as (client, tts, _, _):
+        job = _render(
+            client,
+            intro=False,
+            mix_preset="san_khau_kho",
+            intro_delay_sec=1.5,
+            outro_tail_sec=3.0,
+        )
+        assert job["state"] == "done"
+        assert not job["urls"].get("intro")
+        job_dir = tmp_path / "jobs" / job["job_id"]
+        take_bytes = {
+            take["index"]: (job_dir / take["audio"]).read_bytes()
+            for take in job["takes"]
+        }
+        calls_before = len(tts.calls)
+
+        # Regenerate riêng Dẫn thơ trên Job chưa bật Dẫn thơ trước đó,
+        # không truyền mix_preset/music/padding để giữ nguyên mix hiện tại.
+        regen_resp = client.post(
+            f"/api/jobs/{job['job_id']}/intro/retry",
+            json={
+                "text": "Một lời dẫn mới thêm sau khi đọc thơ.",
+                "intro_style": "Warm intimate narration.",
+            },
+        )
+        assert regen_resp.status_code == 200, regen_resp.text
+        updated = regen_resp.json()["job"]
+
+        assert updated["state"] == "done"
+        assert updated["intro"]["enabled"] is True
+        assert updated["intro"]["text"] == "Một lời dẫn mới thêm sau khi đọc thơ."
+        assert updated["intro"]["style"] == "Warm intimate narration."
+        assert updated["mix_preset"] == "san_khau_kho"
+        assert updated["intro_delay_sec"] == 1.5
+        assert updated["outro_tail_sec"] == 3.0
+        assert updated["urls"]["intro"].endswith("/files/intro.wav")
+        assert len(tts.calls) == calls_before + 1
+        for index, data in take_bytes.items():
+            take = next(t for t in updated["takes"] if t["index"] == index)
+            assert (job_dir / take["audio"]).read_bytes() == data
+
+        # Kiểm tra tải riêng raw cho cả 2 phần (intro.wav và takeN.wav)
+        raw_intro = client.get(updated["urls"]["intro"])
+        selected_take = next(
+            t for t in updated["takes"] if t["index"] == updated["selected_take"]
+        )
+        raw_take = client.get(selected_take["audio_url"])
+        assert raw_intro.status_code == 200
+        assert raw_take.status_code == 200
+        assert raw_intro.content[:4] == b"RIFF"
+        assert raw_take.content[:4] == b"RIFF"
+
+
+@requires_ffmpeg
+def test_regenerate_intro_clears_manual_edit_flag(make_client, tmp_path):
+    with make_client() as (client, _, _, _):
+        job = _render(client, intro=True, intro_text="Dẫn thơ ban đầu.")
+        JobStore(tmp_path / "jobs" / job["job_id"]).update(
+            lambda current: {
+                **current,
+                "intro": {
+                    **(current.get("intro") or {}),
+                    "manual_edit": {"at": "2026-12-04T00:00:00Z", "original_file": "intro.pre_edit.wav"},
+                    "duration_s": 0.6,
+                },
+            }
+        )
+
+        regen_resp = client.post(
+            f"/api/jobs/{job['job_id']}/intro/retry",
+            json={"text": "Dẫn thơ mới thay bản sửa tay."},
+        )
+        assert regen_resp.status_code == 200, regen_resp.text
+        intro = regen_resp.json()["job"]["intro"]
+        assert "manual_edit" not in intro
+        assert "duration_s" not in intro

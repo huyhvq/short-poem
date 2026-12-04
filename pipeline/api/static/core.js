@@ -8,6 +8,86 @@ export const DEFAULT_STYLE =
 
 export const MAX_PADDING_SEC = 60;
 
+/**
+ * Gắn `?v=updated_at` để trình duyệt tải lại audio vừa thay/remix thay vì cache cũ.
+ */
+export function cacheBustedUrl(url, updatedAt) {
+  if (!url) return "";
+  if (updatedAt === undefined || updatedAt === null || updatedAt === "") {
+    return String(url);
+  }
+  const base = String(url);
+  const separator = base.includes("?") ? "&" : "?";
+  return `${base}${separator}v=${encodeURIComponent(String(updatedAt))}`;
+}
+
+/**
+ * Tên file tải xuống cho audio gốc: `job-<id>-takeN.wav` hoặc `job-<id>-intro.wav`.
+ */
+export function manualAudioDownloadName(jobId, { kind = "take", takeIndex = 0 } = {}) {
+  const job = String(jobId || "job");
+  if (kind === "intro") return `${job}-intro.wav`;
+  const index = Number(takeIndex);
+  const takeNumber = (Number.isInteger(index) && index >= 0 ? index : 0) + 1;
+  return `${job}-take${takeNumber}.wav`;
+}
+
+/** Take có Score cũ vì audio đã được thay tay. */
+export function isManualScoreStale(take) {
+  return Boolean(take && take.manual_edit) && take?.score_status === "stale";
+}
+
+/** Job rảnh và đã có ít nhất 1 Take thì cho phép tạo/Regenerate riêng Dẫn thơ. */
+export function canRegenerateIntro(job, busy = false) {
+  if (busy || !job) return false;
+  if (job.state === "queued" || job.state === "running") return false;
+  return Array.isArray(job.takes) && job.takes.length > 0;
+}
+
+/**
+ * URL + tên file cho nút tải audio gốc (raw) của Dẫn thơ và Take đang chọn ở panel Final.
+ */
+export function resolveFinalRawDownloads(job) {
+  const empty = {
+    introUrl: null,
+    introFilename: "",
+    takeUrl: null,
+    takeFilename: "",
+    takeDisplayIndex: null,
+  };
+  if (!job || typeof job !== "object") return empty;
+
+  const introUrl = job.urls?.intro ? String(job.urls.intro) : null;
+  const introFilename = introUrl
+    ? manualAudioDownloadName(job.job_id, { kind: "intro" })
+    : "";
+
+  const selected = job.selected_take;
+  let takeUrl = null;
+  let takeFilename = "";
+  let takeDisplayIndex = null;
+  if (selected !== null && selected !== undefined && Array.isArray(job.takes)) {
+    const selectedNum = Number(selected);
+    const take = job.takes.find((item) => Number(item?.index) === selectedNum);
+    if (take?.audio_url) {
+      takeUrl = String(take.audio_url);
+      takeDisplayIndex = selectedNum + 1;
+      takeFilename = manualAudioDownloadName(job.job_id, {
+        kind: "take",
+        takeIndex: selectedNum,
+      });
+    }
+  }
+
+  return {
+    introUrl,
+    introFilename,
+    takeUrl,
+    takeFilename,
+    takeDisplayIndex,
+  };
+}
+
 export function parseMixPaddingSec(rawValue, label = "Thời lượng nhạc") {
   if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
     return { ok: true, value: null };
