@@ -3,13 +3,27 @@ services:
   app:
     build: .
     image: short-poem:latest
+    container_name: short-poem
+    restart: unless-stopped
     working_dir: /app
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+      PROXY_HEADERS: "${PROXY_HEADERS:-true}"
     # Mount source + .env + jobs/cache/audition/music vào container.
     # .env KHÔNG được bake vào image; app đọc /app/.env lúc chạy.
     volumes:
       - .:/app
     entrypoint: ["python", "-m"]
-    # Ví dụ:
+    command: ["pipeline.api", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # Ví dụ chạy CLI / test (override command):
     #   docker compose run --rm app pipeline.render poem.txt --takes 3
     #   docker compose run --rm app pytest
     #   docker compose run --rm app pipeline.audition --out audition

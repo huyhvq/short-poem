@@ -1,4 +1,4 @@
-name: Auto Deploy via Mounted Path
+name: Auto Deploy on VM
 
 on:
   push:
@@ -9,15 +9,16 @@ jobs:
   deploy:
     runs-on: self-hosted
     steps:
-      - name: Pull code and recreate containers
+      - name: Pull code and reload Docker Compose
         run: |
-          set -e
           APP_DIR="/mnt/docker_data/apps/short-poem"
-
-          apk add --no-cache openssh-client git docker-cli docker-cli-compose
-
+          
+          # Tránh lỗi "dubious ownership" khi UID trong container khác UID trên host
           git config --global --add safe.directory "$APP_DIR"
+          
           cd "$APP_DIR"
           git fetch origin main
           git reset --hard origin/main
-          docker compose up -d --build
+          
+          docker compose up -d --build --remove-orphans
+          docker image prune -f
