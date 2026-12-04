@@ -13,10 +13,7 @@ jobs:
         run: |
           set -e
           APP_DIR="/mnt/docker_data/apps/short-poem"
-
           git config --global --add safe.directory "$APP_DIR"
-          git -C "$APP_DIR" remote set-url origin ssh://git@git.home.arpa:2222/huyhvq/short-poem.git
-          cd "$APP_DIR"
           git fetch origin main
           git reset --hard origin/main
           docker compose up -d --build
