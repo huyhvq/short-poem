@@ -8,7 +8,9 @@ Nguyên tắc an toàn:
 - Server không bao giờ tự gọi TTS hay `/api/render` trong tool loop.
 - Mọi thao tác tốn phí / thay đổi audio cuối (`render`, `select_take`, `remix`,
   `retry_intro`) chỉ sinh thẻ `pending_confirmation` để người dùng tự bấm.
-- Giới hạn tối đa `MAX_TOOL_ROUNDS = 5` vòng tool mỗi lượt.
+- Giới hạn mặc định `MAX_TOOL_ROUNDS = 12` vòng tool mỗi lượt (có thể cấu hình qua
+  `Config.chat_max_tool_rounds` / `CHAT_MAX_TOOL_ROUNDS`), kèm 1 lượt tổng hợp cuối
+  không truyền `tools` nếu vòng cuối vẫn gọi tool.
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ from .api.paths import resolve_job_dir
 from .audition import filter_candidates, list_voices
 from .chat import estimate_chat_cost
 from .chat_store import ChatStore, build_gemini_contents
-from .config import REPO_ROOT, Config
+from .config import DEFAULT_CHAT_MAX_TOOL_ROUNDS, REPO_ROOT, Config
 from .controls import preview_poem
 from .jobstore import JobStore, ManifestError
 from .mix import MixBook, load_mix_book
@@ -39,7 +41,7 @@ from .types import ChatToolCall
 from .usage import usage_tokens
 from .voices import validate_voice_id
 
-MAX_TOOL_ROUNDS = 5
+MAX_TOOL_ROUNDS = DEFAULT_CHAT_MAX_TOOL_ROUNDS
 CATALOG_RESULT_LIMIT = 25
 JOB_ACTION_KINDS = frozenset({"select_take", "remix", "retry_intro"})
 
@@ -428,6 +430,7 @@ class ChatOrchestrator:
         respell_path: Path | str | None = None,
         voice_catalog_fetcher=None,
         chat_store: ChatStore | None = None,
+        max_tool_rounds: int | None = None,
     ) -> None:
         self.config = config
         self.chat_provider = chat_provider
@@ -441,6 +444,22 @@ class ChatOrchestrator:
         )
         self.voice_catalog_fetcher = voice_catalog_fetcher
         self.chat_store = chat_store or ChatStore(self.jobs_root)
+        resolved_max_rounds = (
+            max_tool_rounds
+            if max_tool_rounds is not None
+            else getattr(config, "chat_max_tool_rounds", MAX_TOOL_ROUNDS)
+        )
+        if resolved_max_rounds is None:
+            resolved_max_rounds = MAX_TOOL_ROUNDS
+        if (
+            isinstance(resolved_max_rounds, bool)
+            or not isinstance(resolved_max_rounds, int)
+            or resolved_max_rounds < 1
+        ):
+            raise ValueError(
+                f"max_tool_rounds phải là số nguyên >= 1 (nhận được {resolved_max_rounds!r})"
+            )
+        self.max_tool_rounds = resolved_max_rounds
 
     def _price_info(self) -> dict[str, Any]:
         return {"model": self.config.tts_model, "pricing": self.config.tts_pricing()}
@@ -938,7 +957,9 @@ class ChatOrchestrator:
         total_turn_cost = 0.0
 
         try:
-            for round_idx in range(MAX_TOOL_ROUNDS):
+            max_rounds = self.max_tool_rounds
+            exhausted_tool_rounds = False
+            for round_idx in range(max_rounds):
                 round_text_parts: list[str] = []
                 round_tool_calls: list[ChatToolCall] = []
                 round_raw_parts: list[dict[str, Any]] = []
@@ -1049,13 +1070,80 @@ class ChatOrchestrator:
                 contents.append(fn_entry)
                 turn_gemini_contents.append(fn_entry)
 
-                if round_idx == MAX_TOOL_ROUNDS - 1 and not "".join(all_text_parts).strip():
+                if round_idx == max_rounds - 1:
+                    exhausted_tool_rounds = True
+
+            if exhausted_tool_rounds:
+                synth_text_parts: list[str] = []
+                synth_raw_parts: list[dict[str, Any]] = []
+                synth_usage: dict[str, Any] | None = None
+                synth_raw_cost: float | None = None
+
+                async for chunk in self.chat_provider.stream_chat(
+                    copy.deepcopy(contents),
+                    system_instruction=system_instruction,
+                    tools=None,
+                ):
+                    if chunk.delta_text:
+                        synth_text_parts.append(chunk.delta_text)
+                        all_text_parts.append(chunk.delta_text)
+                        yield {"event": "delta", "data": {"text": chunk.delta_text}}
+                    if chunk.model_parts:
+                        synth_raw_parts.extend(chunk.model_parts)
+                    if chunk.usage:
+                        synth_usage = chunk.usage
+                    if (
+                        isinstance(chunk.raw, dict)
+                        and chunk.raw.get("cost_usd") is not None
+                    ):
+                        synth_raw_cost = float(chunk.raw["cost_usd"])
+
+                in_tok, out_tok = usage_tokens(synth_usage)
+                total_input_tokens += in_tok
+                total_output_tokens += out_tok
+                if synth_raw_cost is not None:
+                    total_turn_cost += synth_raw_cost
+                elif synth_usage:
+                    total_turn_cost += estimate_chat_cost(synth_usage, pricing).usd
+
+                synth_text = "".join(synth_text_parts)
+                if synth_text.strip():
+                    safe_raw_parts = [
+                        p
+                        for p in synth_raw_parts
+                        if not (isinstance(p, dict) and "functionCall" in p)
+                    ]
+                    if safe_raw_parts:
+                        synth_model_parts = _compact_model_parts(safe_raw_parts)
+                        has_visible_text = any(
+                            isinstance(p, dict)
+                            and isinstance(p.get("text"), str)
+                            and not p.get("thought")
+                            and p["text"].strip()
+                            for p in synth_model_parts
+                        )
+                        if not has_visible_text:
+                            synth_model_parts.append({"text": synth_text})
+                    else:
+                        synth_model_parts = [{"text": synth_text}]
+                    synth_entry = {"role": "model", "parts": synth_model_parts}
+                    contents.append(synth_entry)
+                    turn_gemini_contents.append(synth_entry)
+                else:
                     fallback = (
-                        f"Đã đạt giới hạn {MAX_TOOL_ROUNDS} vòng công cụ trong một lượt; "
+                        f"Đã đạt giới hạn {max_rounds} vòng công cụ trong một lượt; "
                         "vui lòng gửi thêm yêu cầu cụ thể nếu cần chỉnh tiếp."
                     )
-                    all_text_parts.append(fallback)
-                    yield {"event": "delta", "data": {"text": fallback}}
+                    delta_fallback = (
+                        f"\n\n{fallback}"
+                        if "".join(all_text_parts).strip()
+                        else fallback
+                    )
+                    all_text_parts.append(delta_fallback)
+                    yield {"event": "delta", "data": {"text": delta_fallback}}
+                    fallback_entry = {"role": "model", "parts": [{"text": fallback}]}
+                    contents.append(fallback_entry)
+                    turn_gemini_contents.append(fallback_entry)
 
             if ui_actions:
                 yield {"event": "ui_actions", "data": {"actions": ui_actions}}

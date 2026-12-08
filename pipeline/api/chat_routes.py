@@ -64,6 +64,7 @@ async def post_chat_stream(body: ChatStreamRequest, request: Request):
         respell_path=state.respell_path,
         voice_catalog_fetcher=state.voice_catalog_fetcher,
         chat_store=ChatStore(state.jobs_root),
+        max_tool_rounds=getattr(state.config, "chat_max_tool_rounds", None),
     )
 
     async def stream():
