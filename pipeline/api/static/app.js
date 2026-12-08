@@ -48,6 +48,12 @@ import {
   progressFromJob,
   resolveFinalRawDownloads,
 } from "./core.js";
+import { createChatController } from "./chat.js";
+import {
+  applyFormPatchToState,
+  captureFormSnapshot,
+  mergeCatalogVoiceOption,
+} from "./chat_core.js";
 import { drawWaveformCanvas, loadAndDrawWaveform } from "./waveform.js";
 
 const state = {
@@ -66,6 +72,7 @@ const state = {
   pollTimer: null,
   takesModule: null,
   recentModule: null,
+  chatModule: null,
   rhythmConfig: null,
   emphasis: null,
   speechText: "",
@@ -360,6 +367,138 @@ function populateSelect(selectEl, items, selectedValue, mapOption) {
     if (value === selectedValue) opt.selected = true;
     selectEl.appendChild(opt);
   }
+}
+
+function getSelectedVoiceMeta() {
+  const opt = el.voiceSelect?.selectedOptions?.[0];
+  if (!opt || opt.dataset.catalogTemp !== "true") {
+    return { voiceLabel: "", voiceGender: "", voicePitch: "" };
+  }
+  return {
+    voiceLabel: opt.dataset.voiceLabel || "",
+    voiceGender: opt.dataset.voiceGender || "",
+    voicePitch: opt.dataset.voicePitch || "",
+  };
+}
+
+function getChatFormState() {
+  return {
+    ...readFormValues(),
+    ...getSelectedVoiceMeta(),
+    normalizedSpeechText: state.normalizedSpeechText,
+  };
+}
+
+function ensureVoiceOption(voiceId, meta = {}) {
+  if (!el.voiceSelect) return;
+  const voices = state.presets?.voices?.voices || [];
+  const merged = mergeCatalogVoiceOption(voices, {
+    voice: voiceId,
+    voice_label: meta.voice_label ?? meta.voiceLabel,
+    voice_gender: meta.voice_gender ?? meta.voiceGender,
+    voice_pitch: meta.voice_pitch ?? meta.voicePitch,
+  });
+  for (const stale of el.voiceSelect.querySelectorAll('option[data-catalog-temp="true"]')) {
+    if (stale.value !== merged.voiceId) {
+      stale.remove();
+    }
+  }
+  if (!merged.voiceId) {
+    syncVoiceSampleButton();
+    return;
+  }
+  if (merged.needsTempOption && merged.option) {
+    let opt = [...el.voiceSelect.options].find((o) => o.value === merged.voiceId);
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = merged.option.value;
+      el.voiceSelect.appendChild(opt);
+    }
+    opt.textContent = merged.option.label;
+    opt.dataset.catalogTemp = "true";
+    opt.dataset.voiceLabel = merged.option.voiceLabel || "";
+    opt.dataset.voiceGender = merged.option.voiceGender || "";
+    opt.dataset.voicePitch = merged.option.voicePitch || "";
+  }
+  if ([...el.voiceSelect.options].some((o) => o.value === merged.voiceId)) {
+    el.voiceSelect.value = merged.voiceId;
+  }
+  syncVoiceSampleButton();
+}
+
+function applyComposerState(nextState, changedFields = []) {
+  if (!nextState) return;
+  el.poemInput.value = nextState.poem ?? "";
+  updateLineCount();
+  el.titleInput.value = nextState.title ?? "";
+  el.authorInput.value = nextState.author ?? "";
+  if (nextState.voice) {
+    ensureVoiceOption(nextState.voice, {
+      voice_label: nextState.voiceLabel,
+      voice_gender: nextState.voiceGender,
+      voice_pitch: nextState.voicePitch,
+    });
+  }
+  el.styleInput.value = nextState.style ?? "";
+  if (
+    nextState.rhythm &&
+    [...el.rhythmSelect.options].some((o) => o.value === nextState.rhythm)
+  ) {
+    el.rhythmSelect.value = nextState.rhythm;
+  }
+  if (
+    nextState.mix_preset &&
+    [...el.mixPresetSelect.options].some((o) => o.value === nextState.mix_preset)
+  ) {
+    el.mixPresetSelect.value = nextState.mix_preset;
+    syncMixPaddingInputs({ force: false });
+  }
+  if (nextState.music !== undefined) {
+    renderMusicControls(state.musicTracks, nextState.music || "");
+  }
+  if (nextState.takes) {
+    el.takesInput.value = String(nextState.takes);
+  }
+  el.introEnabled.checked = Boolean(nextState.introEnabled);
+  el.introText.value = nextState.introText ?? "";
+  if (el.introStyleInput) {
+    el.introStyleInput.value = nextState.introStyle ?? "";
+  }
+  const touchedIntro = changedFields.some(
+    (f) => f === "intro_enabled" || f === "intro_text" || f === "intro_style",
+  );
+  if (touchedIntro && nextState.introEnabled && el.introAccordion) {
+    el.introAccordion.open = true;
+  }
+  if (el.applyGlobalRespell) {
+    el.applyGlobalRespell.checked = nextState.applyGlobalRespell !== false;
+  }
+  if (el.jobRespellInput) {
+    el.jobRespellInput.value = formatRespellLines(nextState.respell || {});
+  }
+  renderMergedRespellChips();
+  if (el.bypassCache) {
+    el.bypassCache.checked = Boolean(nextState.bypassCache);
+  }
+  state.rhythmConfig = nextState.rhythmConfig ?? null;
+  state.emphasis = Array.isArray(nextState.emphasis) ? nextState.emphasis : null;
+  state.speechText = nextState.speechText ?? "";
+  state.speechTextEdited = Boolean(nextState.speechTextEdited);
+  if (!state.activeJobId) {
+    syncHeaderJobTitle(null);
+  }
+}
+
+function applyChatFormPatch(patch) {
+  const current = getChatFormState();
+  const undoSnapshot = captureFormSnapshot(current);
+  const { nextState, changedFields } = applyFormPatchToState(current, patch);
+  applyComposerState(nextState, changedFields);
+  return { undoSnapshot, changedFields };
+}
+
+function restoreChatFormSnapshot(snapshot) {
+  applyComposerState(snapshot, ["intro_enabled", "intro_text", "intro_style"]);
 }
 
 function renderVoiceControls(voicesData) {
@@ -1469,9 +1608,8 @@ function hydrateFormFromJob(job, poemText) {
   }
   el.titleInput.value = job.title || "";
   el.authorInput.value = job.author || "";
-  if (job.voice && [...el.voiceSelect.options].some((o) => o.value === job.voice)) {
-    el.voiceSelect.value = job.voice;
-    syncVoiceSampleButton();
+  if (job.voice) {
+    ensureVoiceOption(job.voice, { voice_label: job.voice_label || "" });
   }
   if (job.style) el.styleInput.value = job.style;
   if (job.rhythm && [...el.rhythmSelect.options].some((o) => o.value === job.rhythm)) {
@@ -1550,6 +1688,7 @@ async function openJob(jobId) {
     ]);
     hydrateFormFromJob(job, poemText);
     setActiveJob(job);
+    state.chatModule?.onJobOpened?.(job);
     if (!job.worker_finished && (job.state === "queued" || job.state === "running")) {
       setBusy(true);
       attachSse(jobId);
@@ -1690,23 +1829,23 @@ async function handlePreview() {
   }
 }
 
-async function handleRenderSubmit(event) {
-  event.preventDefault();
+async function submitRenderFlow() {
   showFormError("");
   const form = readFormValues();
   if (form.respellError) {
     showFormError(form.respellError);
-    return;
+    return { ok: false, error: form.respellError };
   }
   const maxTakes = Number(state.presets?.takes?.max || el.takesInput.max || 5);
-  const built = buildRenderPayload(form, { maxTakes });
+  const chatSessionId = state.chatModule?.getDraftSessionId?.() || null;
+  const built = buildRenderPayload(form, { maxTakes, chatSessionId });
   if (!built.ok) {
     if (form.introEnabled && !String(form.introText || "").trim() && el.introAccordion) {
       el.introAccordion.open = true;
       el.introText?.focus?.();
     }
     showFormError(built.error);
-    return;
+    return { ok: false, error: built.error };
   }
 
   stopSse();
@@ -1726,12 +1865,20 @@ async function handleRenderSubmit(event) {
     renderFinalPanel(null);
     renderCostPanel(null);
     renderErrorsAndScoresPanel(null);
+    state.chatModule?.onJobCreated?.(created.job_id, built.payload.title || "");
     attachSse(created.job_id);
     await refreshRecentJobs();
+    return { ok: true, jobId: created.job_id };
   } catch (err) {
     setBusy(false);
     showFormError(err.message);
+    return { ok: false, error: err.message };
   }
+}
+
+async function handleRenderSubmit(event) {
+  event.preventDefault();
+  await submitRenderFlow();
 }
 
 async function handleSaveGlobalRespell() {
@@ -1942,7 +2089,13 @@ function buildMixActionBody(extra, padding) {
   return body;
 }
 
-async function handleSelectTake(takeIndex, mixPreset, musicPath, padding = null) {
+async function handleSelectTake(
+  takeIndex,
+  mixPreset,
+  musicPath,
+  padding = null,
+  { rethrow = false } = {},
+) {
   if (!state.activeJobId || state.busy) return;
   const chosenPreset =
     mixPreset || state.activeJob?.mix_preset || el.mixPresetSelect.value || null;
@@ -1971,12 +2124,18 @@ async function handleSelectTake(takeIndex, mixPreset, musicPath, padding = null)
   } catch (err) {
     if (err.job) setActiveJob(err.job);
     showFormError(err.message);
+    if (rethrow) throw err;
   } finally {
     setBusy(false);
   }
 }
 
-async function handleRemix(mixPreset, musicPath, padding = null) {
+async function handleRemix(
+  mixPreset,
+  musicPath,
+  padding = null,
+  { rethrow = false } = {},
+) {
   if (!state.activeJobId || state.busy) return;
   const chosenPreset = mixPreset || el.mixPresetSelect.value || null;
   if (mixPreset && el.mixPresetSelect.value !== mixPreset) {
@@ -2000,6 +2159,7 @@ async function handleRemix(mixPreset, musicPath, padding = null) {
   } catch (err) {
     if (err.job) setActiveJob(err.job);
     showFormError(err.message);
+    if (rethrow) throw err;
   } finally {
     setBusy(false);
   }
@@ -2045,6 +2205,7 @@ async function handleDeleteJob(jobId) {
       renderCostPanel(null);
       renderErrorsAndScoresPanel(null);
       renderTakesSection();
+      state.chatModule?.onJobCleared?.();
     }
     await refreshRecentJobs();
   } catch (err) {
@@ -2105,7 +2266,7 @@ async function handleReplaceIntroAudio(file) {
   }
 }
 
-async function runRetryIntro({ source = "errorPanel" } = {}) {
+async function runRetryIntro({ source = "errorPanel", rethrow = false } = {}) {
   if (!state.activeJobId || state.busy) return;
   showFormError("");
   const retryTextEl =
@@ -2126,6 +2287,7 @@ async function runRetryIntro({ source = "errorPanel" } = {}) {
       'Vui lòng nhập hoặc bấm "Gợi ý Dẫn thơ" trước khi Regenerate Dẫn thơ.';
     if (el.introRegenerateStatus) el.introRegenerateStatus.textContent = msg;
     showFormError(msg);
+    if (rethrow) throw new Error(msg);
     return;
   }
 
@@ -2137,7 +2299,10 @@ async function runRetryIntro({ source = "errorPanel" } = {}) {
     const ok = window.confirm(
       "Dẫn thơ đã được thay audio bằng tay. Regenerate Dẫn thơ sẽ render lại và ghi đè file đã sửa. Tiếp tục?",
     );
-    if (!ok) return;
+    if (!ok) {
+      if (rethrow) throw new Error("Đã huỷ Regenerate Dẫn thơ.");
+      return;
+    }
   }
 
   if (source === "form") {
@@ -2177,9 +2342,61 @@ async function runRetryIntro({ source = "errorPanel" } = {}) {
       el.introRegenerateStatus.textContent = `Regenerate lỗi: ${err.message}`;
     }
     showFormError(err.message);
+    if (rethrow) throw err;
   } finally {
     setBusy(false);
   }
+}
+
+async function executeChatConfirmation(confirmation) {
+  if (state.busy) {
+    throw new Error("Studio đang bận xử lý Job, vui lòng đợi.");
+  }
+  const rawKind = confirmation?.kind || "";
+  const payload = confirmation?.payload || {};
+  const kind = rawKind === "job_action" ? payload.action || "remix" : rawKind;
+
+  if (kind === "render") {
+    const res = await submitRenderFlow();
+    if (!res.ok) {
+      throw new Error(res.error || "Không thể bắt đầu Render.");
+    }
+    return res;
+  }
+  if (!state.activeJobId) {
+    throw new Error("Chưa có Job đang mở để thực hiện thao tác hậu kỳ.");
+  }
+  if (kind === "select_take") {
+    await handleSelectTake(
+      Number(payload.take_index ?? 0),
+      payload.mix_preset || null,
+      payload.music || null,
+      null,
+      { rethrow: true },
+    );
+    return { ok: true };
+  }
+  if (kind === "remix") {
+    await handleRemix(
+      payload.mix_preset || null,
+      payload.music || null,
+      null,
+      { rethrow: true },
+    );
+    return { ok: true };
+  }
+  if (kind === "retry_intro") {
+    if (typeof payload.intro_text === "string" && payload.intro_text.trim()) {
+      el.introEnabled.checked = true;
+      el.introText.value = payload.intro_text.trim();
+    }
+    if (typeof payload.intro_style === "string" && el.introStyleInput) {
+      el.introStyleInput.value = payload.intro_style.trim();
+    }
+    await runRetryIntro({ source: "form", rethrow: true });
+    return { ok: true };
+  }
+  throw new Error(`Hành động xác nhận không được hỗ trợ: ${kind}`);
 }
 
 async function settle(promise) {
@@ -2261,6 +2478,7 @@ function renderAuthUser(authInfo) {
 
 function openHistoryDrawer() {
   if (!el.historyDrawer || !el.historyDrawerBackdrop) return;
+  state.chatModule?.closeDrawer?.();
   el.historyDrawerBackdrop.classList.remove("hidden");
   requestAnimationFrame(() => {
     el.historyDrawerBackdrop.classList.add("is-open");
@@ -2465,11 +2683,22 @@ async function init() {
 
   state.takesModule = takesMod;
   state.recentModule = recentMod;
+  state.chatModule = createChatController({
+    getActiveJob: () => state.activeJob,
+    getActiveJobId: () => state.activeJobId,
+    getFormState: getChatFormState,
+    applyFormPatch: (patch) => applyChatFormPatch(patch),
+    restoreFormSnapshot: (snapshot) => restoreChatFormSnapshot(snapshot),
+    runPreview: handlePreview,
+    executeConfirmation: executeChatConfirmation,
+    isBusy: () => state.busy,
+    onDrawerOpen: closeHistoryDrawer,
+  });
 
   renderAuthUser(authRes.value);
   renderHealth(healthRes.value);
   await loadBootstrapConfig();
-  await refreshRecentJobs();
+  await Promise.all([refreshRecentJobs(), state.chatModule.init()]);
 }
 
 init();

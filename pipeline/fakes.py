@@ -4,11 +4,16 @@ Dùng ở test pipeline/CLI và có thể chạy `--fake` để thử luồng no
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from typing import Any
+
 from .provider import (
     ASRProvider,
+    ChatProvider,
     TextProvider,
     TTSProvider,
     register_asr,
+    register_chat,
     register_text,
     register_tts,
 )
@@ -17,6 +22,9 @@ from .types import (
     ASRCapabilities,
     AttemptRecord,
     AudioResult,
+    ChatCapabilities,
+    ChatStreamChunk,
+    ChatToolCall,
     Cost,
     TextCapabilities,
     TextResult,
@@ -180,6 +188,130 @@ class FakeTextProvider(TextProvider):
         )
 
 
+def _normalize_tool_calls(raw_calls: list[dict[str, Any] | ChatToolCall] | None) -> list[ChatToolCall]:
+    out: list[ChatToolCall] = []
+    for idx, item in enumerate(raw_calls or []):
+        if isinstance(item, ChatToolCall):
+            out.append(item)
+        else:
+            out.append(
+                ChatToolCall(
+                    id=str(item.get("id") or f"call_{idx}"),
+                    name=str(item["name"]),
+                    arguments=dict(item.get("arguments") or item.get("args") or {}),
+                )
+            )
+    return out
+
+
+class FakeChatProvider(ChatProvider):
+    """Chat provider giả cho test: stream các turn scripted (text chunks + tool calls), không gọi mạng."""
+
+    def __init__(
+        self,
+        responses: list[dict[str, Any] | str] | None = None,
+        *,
+        text: str = "Xin chào, tôi có thể giúp tối ưu cấu hình đọc thơ của bạn.",
+        chunks: list[str] | None = None,
+        tool_calls: list[dict[str, Any] | ChatToolCall] | None = None,
+        cost_usd: float = 0.0002,
+        input_tokens: int = 100,
+        output_tokens: int = 20,
+        fail_on: dict[int, Exception] | None = None,
+    ):
+        self.responses = list(responses) if responses is not None else None
+        self.text = text
+        self.chunks = list(chunks) if chunks is not None else None
+        self.tool_calls = list(tool_calls) if tool_calls is not None else None
+        self.cost_usd = cost_usd
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.fail_on = fail_on or {}
+        self.calls: list[dict[str, Any]] = []
+        self.name = "fake"
+        self.model = "fake-chat-model"
+        self.capabilities = ChatCapabilities(
+            pricing={"input_usd_per_1m": 0.30, "output_usd_per_1m": 2.50},
+            max_output_tokens=65536,
+            supports_tools=True,
+            supports_streaming=True,
+        )
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        system_instruction: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **options,
+    ) -> AsyncIterator[ChatStreamChunk]:
+        self.calls.append(
+            {
+                "messages": messages,
+                "system_instruction": system_instruction,
+                "tools": tools,
+                "options": options,
+            }
+        )
+        call_no = len(self.calls)
+        if call_no in self.fail_on:
+            _raise_failure(self.fail_on[call_no])
+
+        if self.responses:
+            raw_script = self.responses[min(call_no - 1, len(self.responses) - 1)]
+            script = {"text": raw_script} if isinstance(raw_script, str) else dict(raw_script)
+        else:
+            script = {
+                "text": self.text,
+                "chunks": self.chunks,
+                "tool_calls": self.tool_calls,
+                "cost_usd": self.cost_usd,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+            }
+
+        raw_chunks = script.get("chunks")
+        if raw_chunks is not None:
+            text_chunks = [str(c) for c in raw_chunks]
+        elif script.get("text"):
+            text_chunks = [str(script["text"])]
+        else:
+            text_chunks = []
+
+        parsed_tool_calls = _normalize_tool_calls(script.get("tool_calls"))
+        in_tok = int(script.get("input_tokens", self.input_tokens))
+        out_tok = int(script.get("output_tokens", self.output_tokens))
+        usage = {"promptTokenCount": in_tok, "candidatesTokenCount": out_tok}
+        finish_reason = str(script.get("finish_reason", "STOP"))
+        request_id = str(script.get("request_id") or f"fake-chat-{call_no}")
+        raw_meta: dict[str, Any] = {}
+        if "cost_usd" in script:
+            raw_meta["cost_usd"] = script["cost_usd"]
+
+        if not text_chunks:
+            yield ChatStreamChunk(
+                delta_text="",
+                tool_calls=parsed_tool_calls,
+                usage=usage,
+                finish_reason=finish_reason,
+                request_id=request_id,
+                raw=raw_meta,
+            )
+            return
+
+        for idx, delta in enumerate(text_chunks):
+            is_last = idx == len(text_chunks) - 1
+            yield ChatStreamChunk(
+                delta_text=delta,
+                tool_calls=parsed_tool_calls if is_last else [],
+                usage=usage if is_last else None,
+                finish_reason=finish_reason if is_last else "",
+                request_id=request_id,
+                raw=raw_meta if is_last else {},
+            )
+
+
 register_tts("fake", lambda **kw: FakeTTSProvider(**kw))
 register_asr("fake", lambda **kw: FakeASRProvider(**kw))
 register_text("fake", lambda **kw: FakeTextProvider(**kw))
+register_chat("fake", lambda **kw: FakeChatProvider(**kw))

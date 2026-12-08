@@ -1,0 +1,21 @@
+FROM python:3.14-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# ffmpeg/ffprobe là dependency hệ thống (spec §Runtime và architecture).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Cài sẵn build tools + toàn bộ Python dependencies từ pyproject.toml vào base image.
+COPY pyproject.toml ./
+RUN mkdir -p pipeline \
+    && : > pipeline/__init__.py \
+    && pip install --upgrade setuptools wheel \
+    && pip install -e ".[dev]" \
+    && rm -rf pipeline

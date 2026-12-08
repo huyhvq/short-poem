@@ -1,7 +1,9 @@
 """Pydantic request/response schemas cho API render (spec §API và UI)."""
 from __future__ import annotations
 
-from pydantic import BaseModel
+from typing import Any
+
+from pydantic import BaseModel, Field
 
 
 class RenderRequest(BaseModel):
@@ -30,3 +32,21 @@ class RenderRequest(BaseModel):
     intro_delay_sec: float | None = None
     outro_tail_sec: float | None = None
     bypass_cache: bool = False
+    chat_session_id: str | None = None
+
+
+class ChatStreamRequest(BaseModel):
+    """Body của `POST /api/chat/stream`."""
+
+    message: str
+    session_id: str | None = None
+    job_id: str | None = None
+    form_state: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChatConfirmationUpdateRequest(BaseModel):
+    """Body của `POST /api/chat/confirmations/{confirmation_id}`."""
+
+    status: str
+    session_id: str | None = None
+    job_id: str | None = None

@@ -1,7 +1,21 @@
 services:
+  # Base image (ffmpeg + Python deps). Build khi đổi Dockerfile.base hoặc pyproject.toml:
+  #   docker compose build base
+  base:
+    build:
+      context: .
+      dockerfile: Dockerfile.base
+    image: short-poem-base:latest
+    profiles:
+      - base
+
   # Docker Compose. (wslc chưa hỗ trợ compose — nếu dùng wslc, xem README.)
   app:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: "${BASE_IMAGE:-short-poem-base:latest}"
     image: short-poem:latest
     container_name: short-poem
     restart: unless-stopped

@@ -33,6 +33,14 @@ class TextCapabilities:
     max_output_tokens: int
 
 
+@dataclass(frozen=True)
+class ChatCapabilities:
+    pricing: dict[str, Any]
+    max_output_tokens: int
+    supports_tools: bool = True
+    supports_streaming: bool = True
+
+
 @dataclass
 class Cost:
     usd: float
@@ -87,6 +95,36 @@ class TextResult:
     raw: dict[str, Any] = field(default_factory=dict)
     attempts: list[AttemptRecord] = field(default_factory=list)
     intro_style: str = ""
+
+
+@dataclass
+class ChatToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    thought_signature: str | None = None
+    raw_part: dict[str, Any] | None = field(default=None, compare=False, repr=False)
+
+
+@dataclass
+class ChatStreamChunk:
+    delta_text: str = ""
+    tool_calls: list[ChatToolCall] = field(default_factory=list)
+    usage: dict[str, Any] | None = None
+    finish_reason: str = ""
+    request_id: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+    model_parts: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ChatResult:
+    text: str
+    tool_calls: list[ChatToolCall] = field(default_factory=list)
+    cost: Cost | None = None
+    request_id: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+    attempts: list[AttemptRecord] = field(default_factory=list)
 
 
 @dataclass

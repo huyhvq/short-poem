@@ -62,6 +62,20 @@
 
         <button
           type="button"
+          id="chat-drawer-btn"
+          class="btn btn-secondary btn-sm"
+          aria-expanded="false"
+          aria-controls="chat-drawer"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+          </svg>
+          <span>Trợ lý Gemini</span>
+          <span id="chat-active-dot" class="chat-active-dot hidden" aria-hidden="true"></span>
+        </button>
+
+        <button
+          type="button"
           id="theme-toggle-btn"
           class="theme-toggle-btn"
           aria-label="Chuyển giao diện Sáng / Tối"
@@ -791,6 +805,87 @@
           <p class="muted empty-hint">Đang tải danh sách Job…</p>
         </div>
       </section>
+    </aside>
+
+    <!-- SLIDE-OVER DRAWER: TRỢ LÝ GEMINI -->
+    <div id="chat-drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+    <aside
+      id="chat-drawer"
+      class="chat-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="chat-drawer-title"
+      aria-hidden="true"
+    >
+      <div class="drawer-header chat-drawer-header">
+        <div class="chat-drawer-title-group">
+          <div class="card-title-group">
+            <svg class="card-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+            </svg>
+            <h2 id="chat-drawer-title">Trợ lý Gemini</h2>
+          </div>
+          <span id="chat-context-badge" class="badge chat-context-badge">Bản thảo mới</span>
+        </div>
+        <div class="drawer-header-actions">
+          <span id="chat-total-cost" class="badge mono-num" title="Tổng chi phí chat phiên này">$0.0000</span>
+          <button type="button" id="chat-new-btn" class="btn btn-ghost btn-xs">
+            Cuộc trò chuyện mới
+          </button>
+          <button
+            type="button"
+            id="chat-drawer-close"
+            class="btn btn-ghost btn-xs"
+            aria-label="Đóng Trợ lý Gemini"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="chat-body">
+        <div id="chat-messages" class="chat-messages" aria-live="polite">
+          <div class="chat-empty-state">
+            <p class="chat-empty-title">Bắt đầu từ Bài thơ của bạn</p>
+            <p class="chat-empty-sub">Dán Bài thơ (hoặc nêu tên bài) trước — trợ lý sẽ dựa vào nội dung thơ để gợi ý Giọng đọc, hỏi Style mong muốn, rồi tối ưu cấu hình Render.</p>
+            <div class="chat-starter-chips">
+              <button type="button" class="chat-starter-chip" data-chat-starter="Tôi muốn đọc một bài thơ, hãy hỏi tôi văn bản thơ trước rồi gợi ý Giọng đọc và Style phù hợp.">
+                Bắt đầu: nhập Bài thơ để gợi ý Giọng &amp; Style
+              </button>
+              <button type="button" class="chat-starter-chip" data-chat-starter="Phân tích Bài thơ đang có trên Form, gợi ý Giọng đọc và hỏi tôi muốn Style như thế nào.">
+                Phân tích Bài thơ trên Form → gợi ý Giọng &amp; Style
+              </button>
+              <button type="button" class="chat-starter-chip" data-chat-starter="Kiểm tra giúp tôi Bài thơ có vượt 32 Dòng hay 280 Tiếng không và gợi ý trích đoạn.">
+                Kiểm tra giới hạn 32 Dòng / trích đoạn
+              </button>
+            </div>
+          </div>
+        </div>
+        <div id="chat-tool-status" class="chat-tool-status hidden" role="status" aria-live="polite"></div>
+      </div>
+
+      <div class="chat-footer">
+        <div id="chat-error" class="alert alert-error chat-error hidden" role="alert"></div>
+        <form id="chat-form" class="chat-composer" novalidate>
+          <textarea
+            id="chat-input"
+            class="chat-input"
+            rows="2"
+            placeholder="Dán Bài thơ cần đọc trước (hoặc nêu tên bài / yêu cầu hậu kỳ Job)…"
+            aria-label="Nhập tin nhắn cho Trợ lý Gemini"
+          ></textarea>
+          <div class="chat-composer-bar">
+            <span class="chat-composer-hint">Enter gửi • Shift+Enter xuống dòng</span>
+            <div class="chat-composer-actions">
+              <button type="button" id="chat-stop-btn" class="btn btn-secondary btn-sm hidden">Dừng</button>
+              <button type="submit" id="chat-send-btn" class="btn btn-primary btn-sm">Gửi</button>
+            </div>
+          </div>
+        </form>
+      </div>
     </aside>
 
     <script type="module" src="/static/app.js"></script>

@@ -72,6 +72,10 @@ def test_root_serves_console_html(tmp_path):
         'id="cost-panel"',
         'id="errors-panel"',
         'id="recent-panel"',
+        'id="chat-drawer-btn"',
+        'id="chat-drawer"',
+        'id="chat-messages"',
+        'id="chat-input"',
     ):
         assert expected_id in html, f"Thiếu element {expected_id} trong index.html"
 
@@ -84,6 +88,8 @@ def test_static_assets_served(tmp_path):
             for name in (
                 "api.js",
                 "core.js",
+                "chat_core.js",
+                "chat.js",
                 "app.js",
                 "waveform.js",
                 "takes.js",

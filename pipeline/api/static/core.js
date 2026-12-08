@@ -258,7 +258,8 @@ export function needsScoreRetry(job) {
  * Validate form and build RenderRequest payload.
  * Enforces ADR-0010: send intro=true only when checkbox is checked AND introText is non-empty.
  */
-export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
+export function buildRenderPayload(form, options = {}) {
+  const { maxTakes = 5, chatSessionId = null } = options || {};
   const poem = typeof form?.poem === "string" ? form.poem : "";
   if (!poem.trim()) {
     return { ok: false, error: "Vui lòng nhập Bài thơ (4–8 Dòng)." };
@@ -329,6 +330,16 @@ export function buildRenderPayload(form, { maxTakes = 5 } = {}) {
         : null,
     bypass_cache: Boolean(form?.bypassCache),
   };
+
+  const rawSessionId =
+    typeof chatSessionId === "string" && chatSessionId.trim()
+      ? chatSessionId.trim()
+      : typeof form?.chatSessionId === "string" && form.chatSessionId.trim()
+        ? form.chatSessionId.trim()
+        : "";
+  if (rawSessionId) {
+    payload.chat_session_id = rawSessionId;
+  }
 
   return { ok: true, payload };
 }

@@ -48,6 +48,10 @@ class Config:
     text_model: str = "gemini-3.5-flash-lite"
     text_max_output_tokens: int = 65536
     text_temperature: float | None = None
+    chat_provider: str = "gemini"
+    chat_model: str = ""
+    chat_max_output_tokens: int = 65536
+    chat_temperature: float | None = None
     takes_default: int = 3
     takes_max: int = 5
     music_path: str = "music/default.m4a"
@@ -90,6 +94,7 @@ class Config:
         tts_cfg = gemini_cfg.get("tts") or {}
         asr_cfg = gemini_cfg.get("asr") or {}
         text_cfg = gemini_cfg.get("text") or {}
+        chat_cfg = gemini_cfg.get("chat") or {}
         raw_temp = merged.get("TEXT_TEMPERATURE", "")
         if raw_temp != "":
             text_temperature: float | None = float(raw_temp)
@@ -102,6 +107,28 @@ class Config:
             raw_max_tokens
             if raw_max_tokens != ""
             else text_cfg.get("max_output_tokens", 65536)
+        )
+        text_model = merged.get("TEXT_MODEL") or str(
+            text_cfg.get("model") or "gemini-3.5-flash-lite"
+        )
+        raw_chat_temp = merged.get("CHAT_TEMPERATURE", "")
+        if raw_chat_temp != "":
+            chat_temperature: float | None = float(raw_chat_temp)
+        elif chat_cfg.get("temperature") is not None:
+            chat_temperature = float(chat_cfg["temperature"])
+        else:
+            chat_temperature = text_temperature
+        raw_chat_max_tokens = merged.get("CHAT_MAX_OUTPUT_TOKENS", "")
+        if raw_chat_max_tokens != "":
+            chat_max_output_tokens = int(raw_chat_max_tokens)
+        elif chat_cfg.get("max_output_tokens") is not None:
+            chat_max_output_tokens = int(chat_cfg["max_output_tokens"])
+        else:
+            chat_max_output_tokens = text_max_output_tokens
+        chat_model = (
+            merged.get("CHAT_MODEL")
+            or str(chat_cfg.get("model") or "")
+            or text_model
         )
         raw_allowed_groups = merged.get("OIDC_ALLOWED_GROUPS", "")
         oidc_allowed_groups = tuple(
@@ -121,10 +148,13 @@ class Config:
             asr_model=merged.get("ASR_MODEL")
             or str(asr_cfg.get("model") or "gemini-3.5-transcribe"),
             text_provider=merged.get("TEXT_PROVIDER", "gemini"),
-            text_model=merged.get("TEXT_MODEL")
-            or str(text_cfg.get("model") or "gemini-3.5-flash-lite"),
+            text_model=text_model,
             text_max_output_tokens=text_max_output_tokens,
             text_temperature=text_temperature,
+            chat_provider=merged.get("CHAT_PROVIDER") or "gemini",
+            chat_model=chat_model,
+            chat_max_output_tokens=chat_max_output_tokens,
+            chat_temperature=chat_temperature,
             takes_default=int(merged.get("TAKES_DEFAULT", "3")),
             takes_max=int(merged.get("TAKES_MAX", "5")),
             music_path=merged.get("MUSIC_PATH", "music/default.m4a"),
@@ -157,6 +187,18 @@ class Config:
         text_cfg = self.gemini("text")
         per_model = (text_cfg.get("models") or {}).get(self.text_model) or {}
         return per_model.get("pricing") or text_cfg.get("pricing", {})
+
+    def chat_pricing(self) -> dict:
+        """Pricing của chat model đang chọn (ưu tiên map theo model, fallback `gemini.chat` rồi `gemini.text`)."""
+        chat_cfg = self.gemini("chat")
+        effective_model = self.chat_model or self.text_model
+        per_model = (chat_cfg.get("models") or {}).get(effective_model) or {}
+        pricing = per_model.get("pricing") or chat_cfg.get("pricing")
+        if pricing:
+            return pricing
+        text_cfg = self.gemini("text")
+        text_per_model = (text_cfg.get("models") or {}).get(effective_model) or {}
+        return text_per_model.get("pricing") or text_cfg.get("pricing", {})
 
     def gemini_base_url(self) -> str:
         return self.providers.get("gemini", {}).get(

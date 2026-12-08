@@ -2,7 +2,12 @@
 .gitignore
 .dockerignore
 Dockerfile
+Dockerfile.base
 docker-compose.yml
+.forgejo
+.scratch
+.agents
+.unslop-anything
 
 # Secrets — không bake vào image
 .env

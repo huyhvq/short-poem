@@ -1,0 +1,4 @@
+{
+  "ignoreRules": ["tracked-caps-label", "status-dot", "decorative-pulse", "invented-stat"],
+  "ignorePaths": []
+}

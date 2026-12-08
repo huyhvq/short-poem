@@ -1,4 +1,5 @@
 import { extractApiError, isTerminalJobEvent } from "./core.js";
+import { consumeSseChunk, flushSseBuffer } from "./chat_core.js";
 
 export class ApiError extends Error {
   constructor(status, message, job = null) {
@@ -278,4 +279,101 @@ export function subscribeJobEvents(jobId, { onEvent, onDone, onError } = {}) {
   };
 
   return close;
+}
+
+function dispatchChatSseEvent(handlers, evt) {
+  if (!evt || !handlers) return;
+  const { event, data } = evt;
+  handlers.onEvent?.(event, data);
+  if (event === "session") handlers.onSession?.(data);
+  else if (event === "tool_status") handlers.onToolStatus?.(data);
+  else if (event === "delta") handlers.onDelta?.(data);
+  else if (event === "ui_actions") handlers.onUiActions?.(data);
+  else if (event === "confirmation") handlers.onConfirmation?.(data);
+  else if (event === "done") handlers.onDone?.(data);
+  else if (event === "error") handlers.onError?.(data);
+}
+
+export async function streamChat(body, handlers = {}, { signal } = {}) {
+  const response = await fetch("/api/chat/stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!response.ok) {
+    handleUnauthorized(response.status);
+    let parsedBody = null;
+    const text = await response.text().catch(() => "");
+    if (text) {
+      try {
+        parsedBody = JSON.parse(text);
+      } catch {
+        parsedBody = { detail: text };
+      }
+    }
+    const parsed = extractApiError(response.status, parsedBody);
+    throw new ApiError(response.status, parsed.message, parsed.job);
+  }
+
+  if (!response.body || typeof response.body.getReader !== "function") {
+    throw new Error("Không nhận được SSE stream từ máy chủ.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let sseState = { buffer: "" };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      const step = consumeSseChunk(sseState, chunk);
+      sseState = step.state;
+      for (const evt of step.events) {
+        dispatchChatSseEvent(handlers, evt);
+      }
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      const step = consumeSseChunk(sseState, tail);
+      sseState = step.state;
+      for (const evt of step.events) {
+        dispatchChatSseEvent(handlers, evt);
+      }
+    }
+    const flushed = flushSseBuffer(sseState);
+    for (const evt of flushed.events) {
+      dispatchChatSseEvent(handlers, evt);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function getChatSession(sessionId) {
+  return requestJson(`/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "GET",
+  });
+}
+
+export function getJobChat(jobId) {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/chat`, {
+    method: "GET",
+  });
+}
+
+export function updateChatConfirmation(confirmationId, body) {
+  return requestJson(
+    `/api/chat/confirmations/${encodeURIComponent(confirmationId)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
 }

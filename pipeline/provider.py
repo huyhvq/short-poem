@@ -6,11 +6,14 @@ implementation là Gemini direct; interface giữ để thêm provider mới kh�
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 from .types import (
     ASRCapabilities,
     AudioResult,
+    ChatCapabilities,
+    ChatStreamChunk,
     TextCapabilities,
     TextResult,
     TranscriptResult,
@@ -42,9 +45,25 @@ class TextProvider(abc.ABC):
         raise NotImplementedError
 
 
+class ChatProvider(abc.ABC):
+    capabilities: ChatCapabilities
+
+    @abc.abstractmethod
+    def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        system_instruction: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **options,
+    ) -> AsyncIterator[ChatStreamChunk]:
+        raise NotImplementedError
+
+
 _TTS_FACTORIES: dict[str, Callable[..., TTSProvider]] = {}
 _ASR_FACTORIES: dict[str, Callable[..., ASRProvider]] = {}
 _TEXT_FACTORIES: dict[str, Callable[..., TextProvider]] = {}
+_CHAT_FACTORIES: dict[str, Callable[..., ChatProvider]] = {}
 
 
 def register_tts(name: str, factory: Callable[..., TTSProvider]) -> None:
@@ -90,4 +109,21 @@ def make_text(name: str, **kwargs) -> TextProvider:
         factory = _TEXT_FACTORIES[name]
     except KeyError:
         raise KeyError(f"unknown text provider: {name!r} (đã đăng ký: {sorted(_TEXT_FACTORIES)})")
+    return factory(**kwargs)
+
+
+def register_chat(name: str, factory: Callable[..., ChatProvider]) -> None:
+    _CHAT_FACTORIES[name] = factory
+
+
+def available_chat() -> list[str]:
+    """Tên các chat provider đã đăng ký (dùng cho thông báo cấu hình)."""
+    return sorted(_CHAT_FACTORIES)
+
+
+def make_chat(name: str, **kwargs) -> ChatProvider:
+    try:
+        factory = _CHAT_FACTORIES[name]
+    except KeyError:
+        raise KeyError(f"unknown chat provider: {name!r} (đã đăng ký: {sorted(_CHAT_FACTORIES)})")
     return factory(**kwargs)

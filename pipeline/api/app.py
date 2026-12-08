@@ -15,6 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from ..chat import build_chat_provider
 from ..config import REPO_ROOT, Config
 from ..constants import normalize_style_prompt
 from ..jobstore import JobStore, ManifestError
@@ -59,10 +60,26 @@ MEDIA_TYPES = {
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-def _build_missing_providers(config: Config, tts_provider, asr_provider, text_provider):
+def _build_missing_providers(
+    config: Config,
+    tts_provider,
+    asr_provider,
+    text_provider,
+    chat_provider=None,
+):
     """Tạo provider từ Config khi không được inject; fail-fast nếu thiếu key."""
     if tts_provider is not None and asr_provider is not None and text_provider is not None:
-        return tts_provider, asr_provider, text_provider
+        if chat_provider is None:
+            if config.gemini_api_key:
+                try:
+                    chat_provider = build_chat_provider(config)
+                except Exception as exc:  # noqa: BLE001 - ChatConfigError
+                    raise RuntimeError(f"không tạo được chat provider: {exc}") from exc
+            else:
+                from ..fakes import FakeChatProvider
+
+                chat_provider = FakeChatProvider()
+        return tts_provider, asr_provider, text_provider, chat_provider
 
     if not config.gemini_api_key:
         raise RuntimeError(
@@ -85,7 +102,12 @@ def _build_missing_providers(config: Config, tts_provider, asr_provider, text_pr
             text_provider = build_text_provider(config)
         except Exception as exc:  # noqa: BLE001 - TextConfigError
             raise RuntimeError(f"không tạo được text provider: {exc}") from exc
-    return tts_provider, asr_provider, text_provider
+    if chat_provider is None:
+        try:
+            chat_provider = build_chat_provider(config)
+        except Exception as exc:  # noqa: BLE001 - ChatConfigError
+            raise RuntimeError(f"không tạo được chat provider: {exc}") from exc
+    return tts_provider, asr_provider, text_provider, chat_provider
 
 
 def create_app(
@@ -94,6 +116,7 @@ def create_app(
     tts_provider=None,
     asr_provider=None,
     text_provider=None,
+    chat_provider=None,
     jobs_root: str | Path = "jobs",
     cache_root: str | Path = "cache",
     mix_book=None,
@@ -109,12 +132,14 @@ def create_app(
 ) -> FastAPI:
     config = config or Config.load()
     validate_oidc_config(config)
+    from ..chat_store import attach_session_to_job, validate_session_id
+    from .chat_routes import router as chat_router
     voices_path_p = Path(voices_path) if voices_path is not None else DEFAULT_VOICES_PATH
     if voices_path is not None:
         config = replace(config, voices=load_voices_data(voices_path_p))
 
-    tts_provider, asr_provider, text_provider = _build_missing_providers(
-        config, tts_provider, asr_provider, text_provider
+    tts_provider, asr_provider, text_provider, chat_provider = _build_missing_providers(
+        config, tts_provider, asr_provider, text_provider, chat_provider
     )
     mix_book = mix_book or load_mix_book()
     rhythm_book = load_rhythm_book()
@@ -157,7 +182,7 @@ def create_app(
             if start_worker:
                 await worker.stop()
             await oidc_client.aclose()
-            for provider in (tts_provider, asr_provider, text_provider):
+            for provider in (tts_provider, asr_provider, text_provider, chat_provider):
                 aclose = getattr(provider, "aclose", None)
                 if callable(aclose):
                     await aclose()
@@ -169,6 +194,7 @@ def create_app(
     app.state.tts_provider = tts_provider
     app.state.asr_provider = asr_provider
     app.state.text_provider = text_provider
+    app.state.chat_provider = chat_provider
     app.state.jobs_root = jobs_root
     app.state.cache_root = cache_root
     app.state.mix_book = mix_book
@@ -252,6 +278,12 @@ def create_app(
         except (MusicPathError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=f"nhạc nền không hợp lệ: {exc}") from exc
 
+        if body.chat_session_id is not None:
+            try:
+                validate_session_id(body.chat_session_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         job_id = f"job-{secrets.token_hex(4)}"
         while (jobs_root / job_id).exists():
             job_id = f"job-{secrets.token_hex(4)}"
@@ -302,6 +334,22 @@ def create_app(
             **owner_fields,
         )
         store.write_text("poem.txt", body.poem)
+        chat_session_attached: bool | None = None
+        if body.chat_session_id is not None:
+            try:
+                chat_session_attached = attach_session_to_job(
+                    jobs_root,
+                    body.chat_session_id,
+                    job_id,
+                    expected_owner_sub=user.sub if user is not None else None,
+                )
+            except PermissionError as exc:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except ValueError as exc:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         queued_body = body.model_copy(
             update={
                 "music": job_music,
@@ -312,15 +360,16 @@ def create_app(
         )
         await worker.submit(job_id, queued_body)
 
-        return JSONResponse(
-            status_code=202,
-            content={
-                "job_id": job_id,
-                "state": "queued",
-                "events_url": f"/api/jobs/{job_id}/events",
-                "self_url": f"/api/jobs/{job_id}",
-            },
-        )
+        response_content = {
+            "job_id": job_id,
+            "state": "queued",
+            "events_url": f"/api/jobs/{job_id}/events",
+            "self_url": f"/api/jobs/{job_id}",
+        }
+        if chat_session_attached is not None:
+            response_content["chat_session_attached"] = chat_session_attached
+
+        return JSONResponse(status_code=202, content=response_content)
 
     @app.get("/api/jobs/{job_id}")
     async def get_job(job_id: str):
@@ -454,6 +503,7 @@ def create_app(
 
     app.include_router(build_auth_router(oidc_client, cookie_codec, config))
     app.include_router(controls_router)
+    app.include_router(chat_router)
 
     @app.get("/", include_in_schema=False)
     async def get_console_index(request: Request):
