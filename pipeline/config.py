@@ -13,6 +13,26 @@ import yaml
 from .constants import DEFAULT_STYLE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CHAT_MAX_TOOL_ROUNDS = 12
+
+
+def _parse_positive_int(raw: object, name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} phải là số nguyên >= 1 (nhận được {raw!r})")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        try:
+            value = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} phải là số nguyên >= 1 (nhận được {raw!r})"
+            ) from exc
+    else:
+        raise ValueError(f"{name} phải là số nguyên >= 1 (nhận được {raw!r})")
+    if value < 1:
+        raise ValueError(f"{name} phải >= 1 (nhận được {value})")
+    return value
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -52,6 +72,7 @@ class Config:
     chat_model: str = ""
     chat_max_output_tokens: int = 65536
     chat_temperature: float | None = None
+    chat_max_tool_rounds: int = DEFAULT_CHAT_MAX_TOOL_ROUNDS
     takes_default: int = 3
     takes_max: int = 5
     music_path: str = "music/default.m4a"
@@ -65,6 +86,11 @@ class Config:
     app_base_url: str = ""
     providers: dict = field(default_factory=dict)
     voices: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.chat_max_tool_rounds = _parse_positive_int(
+            self.chat_max_tool_rounds, "chat_max_tool_rounds"
+        )
 
     @property
     def oidc_enabled(self) -> bool:
@@ -130,6 +156,17 @@ class Config:
             or str(chat_cfg.get("model") or "")
             or text_model
         )
+        raw_chat_max_tool_rounds = merged.get("CHAT_MAX_TOOL_ROUNDS", "").strip()
+        if raw_chat_max_tool_rounds != "":
+            chat_max_tool_rounds = _parse_positive_int(
+                raw_chat_max_tool_rounds, "CHAT_MAX_TOOL_ROUNDS"
+            )
+        elif chat_cfg.get("max_tool_rounds") is not None:
+            chat_max_tool_rounds = _parse_positive_int(
+                chat_cfg["max_tool_rounds"], "gemini.chat.max_tool_rounds"
+            )
+        else:
+            chat_max_tool_rounds = DEFAULT_CHAT_MAX_TOOL_ROUNDS
         raw_allowed_groups = merged.get("OIDC_ALLOWED_GROUPS", "")
         oidc_allowed_groups = tuple(
             item.strip() for item in raw_allowed_groups.split(",") if item.strip()
@@ -155,6 +192,7 @@ class Config:
             chat_model=chat_model,
             chat_max_output_tokens=chat_max_output_tokens,
             chat_temperature=chat_temperature,
+            chat_max_tool_rounds=chat_max_tool_rounds,
             takes_default=int(merged.get("TAKES_DEFAULT", "3")),
             takes_max=int(merged.get("TAKES_MAX", "5")),
             music_path=merged.get("MUSIC_PATH", "music/default.m4a"),

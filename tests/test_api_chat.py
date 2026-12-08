@@ -323,3 +323,29 @@ def test_chat_endpoints_enforce_oidc_and_owner_on_attach(tmp_path):
         )
         assert ok.status_code == 202
         assert ok.json()["chat_session_attached"] is True
+
+
+def test_chat_stream_respects_config_chat_max_tool_rounds_and_synthesizes(tmp_path):
+    chat = FakeChatProvider(
+        responses=[
+            {"tool_calls": [{"name": "get_studio_context", "args": {}}], "text": ""},
+            {"tool_calls": [{"name": "get_studio_context", "args": {}}], "text": ""},
+            {"text": "Tổng hợp cuối sau khi chạm giới hạn cấu hình."},
+        ]
+    )
+    app, _, _ = _make_app(
+        tmp_path,
+        chat=chat,
+        config=Config(chat_max_tool_rounds=2),
+        start_worker=False,
+    )
+    with TestClient(app) as client:
+        resp = client.post("/api/chat/stream", json={"message": "Kiểm tra giúp mình"})
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert len(chat.calls) == 3
+        assert chat.calls[0]["tools"] is not None
+        assert chat.calls[1]["tools"] is not None
+        assert chat.calls[2]["tools"] is None
+        assert events[-1]["event"] == "done"
+        assert events[-1]["data"]["text"] == "Tổng hợp cuối sau khi chạm giới hạn cấu hình."

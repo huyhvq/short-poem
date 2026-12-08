@@ -495,6 +495,7 @@ async def test_post_render_job_actions_and_active_job_context(tmp_path):
 
 
 async def test_max_tool_rounds_guard_and_provider_error(tmp_path):
+    assert MAX_TOOL_ROUNDS == 12
     loop_provider = FakeChatProvider(
         tool_calls=[{"name": "get_studio_context", "args": {}}],
         text="",
@@ -504,10 +505,23 @@ async def test_max_tool_rounds_guard_and_provider_error(tmp_path):
         chat_provider=loop_provider,
         jobs_root=tmp_path / "jobs",
     )
+    assert orchestrator.max_tool_rounds == 12
     events = await _collect_events(orchestrator, message="Kiểm tra giúp")
-    assert len(loop_provider.calls) == MAX_TOOL_ROUNDS
+    # 12 vòng gọi tool + 1 lượt tổng hợp cuối không kèm tools
+    assert len(loop_provider.calls) == MAX_TOOL_ROUNDS + 1
+    assert all(
+        c["tools"] == CHAT_FUNCTION_DECLARATIONS
+        for c in loop_provider.calls[:MAX_TOOL_ROUNDS]
+    )
+    assert loop_provider.calls[-1]["tools"] is None
+    # Loop safety: lượt tổng hợp cuối không thực thi thêm tool dù provider vẫn trả tool_calls
+    tool_done_events = [
+        e for e in events if e["event"] == "tool_status" and e["data"]["status"] == "done"
+    ]
+    assert len(tool_done_events) == MAX_TOOL_ROUNDS
     assert events[-1]["event"] == "done"
     assert "giới hạn" in events[-1]["data"]["text"]
+    assert f"{MAX_TOOL_ROUNDS} vòng công cụ" in events[-1]["data"]["text"]
 
     failing_provider = FakeChatProvider(
         fail_on={1: ProviderHTTPError(429, "quota exceeded", "quota exceeded")}
@@ -520,6 +534,212 @@ async def test_max_tool_rounds_guard_and_provider_error(tmp_path):
     err_events = await _collect_events(orch_err, message="Xin chào")
     assert [e["event"] for e in err_events] == ["session", "error"]
     assert err_events[1]["data"]["code"] == "provider_429"
+
+
+async def test_multi_step_over_five_tool_rounds_succeeds_under_default_12(tmp_path):
+    """Luồng 6 vòng gọi tool tuần tự hoàn tất tự nhiên dưới mặc định 12 vòng mà không chạm trần."""
+    responses = [
+        {"tool_calls": [{"name": "get_studio_context", "args": {}}], "text": ""}
+        for _ in range(6)
+    ] + [
+        {"text": "Đã hoàn tất cả 6 bước chuẩn bị cấu hình cho bài thơ của bạn."}
+    ]
+    provider = FakeChatProvider(responses=responses)
+    orchestrator = ChatOrchestrator(
+        config=_config_with_saved_voices(),
+        chat_provider=provider,
+        jobs_root=tmp_path / "jobs",
+    )
+    events = await _collect_events(orchestrator, message="Chuẩn bị bài thơ nhiều bước")
+    assert len(provider.calls) == 7
+    assert all(c["tools"] == CHAT_FUNCTION_DECLARATIONS for c in provider.calls)
+    done = events[-1]["data"]
+    assert done["text"] == "Đã hoàn tất cả 6 bước chuẩn bị cấu hình cho bài thơ của bạn."
+    assert "giới hạn" not in done["text"]
+
+
+async def test_final_toolless_synthesis_when_hitting_max_tool_rounds(tmp_path):
+    """Khi vòng công cụ cuối vẫn gọi tool, thực hiện 1 lượt gọi không truyền tools để tổng hợp phản hồi."""
+    provider = FakeChatProvider(
+        responses=[
+            {
+                "tool_calls": [{"name": "get_studio_context", "args": {}}],
+                "text": "",
+                "cost_usd": 0.0001,
+                "input_tokens": 50,
+                "output_tokens": 10,
+            },
+            {
+                "tool_calls": [{"name": "get_studio_context", "args": {}}],
+                "text": "",
+                "cost_usd": 0.0001,
+                "input_tokens": 60,
+                "output_tokens": 12,
+            },
+            {
+                "tool_calls": [{"name": "get_studio_context", "args": {}}],
+                "text": "",
+                "cost_usd": 0.0001,
+                "input_tokens": 70,
+                "output_tokens": 14,
+            },
+            {
+                "chunks": ["Mình đã kiểm tra ngữ cảnh studio xong. ", "Bạn muốn chọn giọng nào tiếp?"],
+                # Dù provider trả kèm tool_call lạc ở lượt tổng hợp, không được thực thi thêm tool
+                "tool_calls": [{"name": "get_studio_context", "args": {}}],
+                "cost_usd": 0.0002,
+                "input_tokens": 90,
+                "output_tokens": 25,
+            },
+        ]
+    )
+    cfg = _config_with_saved_voices()
+    cfg.chat_max_tool_rounds = 3
+    jobs_root = tmp_path / "jobs"
+    orchestrator = ChatOrchestrator(
+        config=cfg,
+        chat_provider=provider,
+        jobs_root=jobs_root,
+    )
+    assert orchestrator.max_tool_rounds == 3
+
+    events = await _collect_events(
+        orchestrator,
+        message="Kiểm tra toàn bộ cài đặt",
+        session_id="chat-synth01",
+    )
+    assert len(provider.calls) == 4
+    assert all(c["tools"] == CHAT_FUNCTION_DECLARATIONS for c in provider.calls[:3])
+    assert provider.calls[3]["tools"] is None
+
+    tool_done_events = [
+        e for e in events if e["event"] == "tool_status" and e["data"]["status"] == "done"
+    ]
+    assert len(tool_done_events) == 3
+
+    done = events[-1]["data"]
+    assert done["text"] == "Mình đã kiểm tra ngữ cảnh studio xong. Bạn muốn chọn giọng nào tiếp?"
+    assert "giới hạn" not in done["text"]
+    assert done["usage"] == {"input_tokens": 270, "output_tokens": 61}
+    assert done["cost_usd"] == pytest.approx(0.0005)
+
+    doc = ChatStore(jobs_root).load_session("chat-synth01")
+    last_content = doc["messages"][1]["gemini_contents"][-1]
+    assert last_content["role"] == "model"
+    assert all("functionCall" not in p for p in last_content["parts"])
+    assert last_content["parts"][-1]["text"] == done["text"]
+
+
+async def test_final_toolless_synthesis_empty_after_interim_text_appends_fallback(tmp_path):
+    """Nếu vòng trước đã stream text tạm nhưng lượt tổng hợp cuối rỗng text, vẫn phát fallback."""
+    provider = FakeChatProvider(
+        responses=[
+            {
+                "text": "Đang kiểm tra ngữ cảnh...",
+                "tool_calls": [{"name": "get_studio_context", "args": {}}],
+            },
+            {
+                "text": "",
+                "tool_calls": [{"name": "get_studio_context", "args": {}}],
+            },
+            {
+                "text": "",
+            },
+        ]
+    )
+    orchestrator = ChatOrchestrator(
+        config=_config_with_saved_voices(),
+        chat_provider=provider,
+        jobs_root=tmp_path / "jobs",
+        max_tool_rounds=2,
+    )
+    events = await _collect_events(orchestrator, message="Kiểm tra")
+    assert len(provider.calls) == 3
+    assert provider.calls[-1]["tools"] is None
+    done_text = events[-1]["data"]["text"]
+    assert done_text.startswith("Đang kiểm tra ngữ cảnh...")
+    assert "Đã đạt giới hạn 2 vòng công cụ" in done_text
+
+
+def test_chat_max_tool_rounds_config_precedence_and_validation(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHAT_MAX_TOOL_ROUNDS", raising=False)
+
+    # 1. Mặc định 12 khi không có cả env lẫn gemini.chat.max_tool_rounds trong YAML
+    minimal_yaml = tmp_path / "minimal.yaml"
+    minimal_yaml.write_text("gemini:\n  chat:\n    model: gemini-3.5-flash\n", encoding="utf-8")
+    cfg_default = Config.load(env_path=tmp_path / "missing.env", providers_path=minimal_yaml)
+    assert cfg_default.chat_max_tool_rounds == 12
+
+    # 2. Đọc từ presets/providers.yaml mặc định của repo -> 12
+    cfg_repo = Config.load(env_path=tmp_path / "missing.env")
+    assert cfg_repo.chat_max_tool_rounds == 12
+
+    # 3. Đọc từ gemini.chat.max_tool_rounds trong YAML
+    custom_yaml = tmp_path / "providers.yaml"
+    custom_yaml.write_text(
+        "gemini:\n  chat:\n    model: gemini-3.5-flash\n    max_tool_rounds: 9\n",
+        encoding="utf-8",
+    )
+    cfg_yaml = Config.load(env_path=tmp_path / "missing.env", providers_path=custom_yaml)
+    assert cfg_yaml.chat_max_tool_rounds == 9
+
+    # 4. .env CHAT_MAX_TOOL_ROUNDS override YAML
+    env_file = tmp_path / ".env"
+    env_file.write_text("CHAT_MAX_TOOL_ROUNDS=15\n", encoding="utf-8")
+    cfg_dotenv = Config.load(env_path=env_file, providers_path=custom_yaml)
+    assert cfg_dotenv.chat_max_tool_rounds == 15
+
+    # 5. Biến môi trường thật (os.environ) override .env và YAML
+    monkeypatch.setenv("CHAT_MAX_TOOL_ROUNDS", "20")
+    cfg_env = Config.load(env_path=env_file, providers_path=custom_yaml)
+    assert cfg_env.chat_max_tool_rounds == 20
+
+    # 6. Kiểm tra giá trị không hợp lệ (< 1, không phải số nguyên, bool)
+    for bad_env in ("0", "-3", "abc", "1.5"):
+        monkeypatch.setenv("CHAT_MAX_TOOL_ROUNDS", bad_env)
+        with pytest.raises(ValueError):
+            Config.load(env_path=tmp_path / "missing.env", providers_path=custom_yaml)
+    monkeypatch.delenv("CHAT_MAX_TOOL_ROUNDS", raising=False)
+
+    for bad_yaml_val in ("0", "-2", "false", "true", "3.5", '"nope"'):
+        bad_yaml = tmp_path / "bad.yaml"
+        bad_yaml.write_text(
+            f"gemini:\n  chat:\n    max_tool_rounds: {bad_yaml_val}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            Config.load(env_path=tmp_path / "missing.env", providers_path=bad_yaml)
+
+    with pytest.raises(ValueError):
+        Config(chat_max_tool_rounds=0)
+    with pytest.raises(ValueError):
+        Config(chat_max_tool_rounds=-1)
+    with pytest.raises(ValueError):
+        Config(chat_max_tool_rounds=False)  # type: ignore[arg-type]
+
+    # 7. ChatOrchestrator tương thích ngược và kiểm tra max_tool_rounds >= 1
+    orch_from_cfg = ChatOrchestrator(
+        config=Config(chat_max_tool_rounds=7),
+        chat_provider=FakeChatProvider(),
+        jobs_root=tmp_path / "jobs-cfg",
+    )
+    assert orch_from_cfg.max_tool_rounds == 7
+
+    orch_override = ChatOrchestrator(
+        config=Config(chat_max_tool_rounds=7),
+        chat_provider=FakeChatProvider(),
+        jobs_root=tmp_path / "jobs-override",
+        max_tool_rounds=4,
+    )
+    assert orch_override.max_tool_rounds == 4
+
+    with pytest.raises(ValueError):
+        ChatOrchestrator(
+            config=Config(),
+            chat_provider=FakeChatProvider(),
+            jobs_root=tmp_path / "jobs-bad",
+            max_tool_rounds=0,
+        )
 
 
 async def test_orchestrator_preserves_thought_signature_across_tool_rounds(tmp_path):

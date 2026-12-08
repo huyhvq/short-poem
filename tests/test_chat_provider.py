@@ -249,6 +249,7 @@ def test_config_loads_chat_defaults_and_env_overrides(tmp_path, monkeypatch):
         "CHAT_MODEL",
         "CHAT_TEMPERATURE",
         "CHAT_MAX_OUTPUT_TOKENS",
+        "CHAT_MAX_TOOL_ROUNDS",
         "TEXT_MODEL",
         "TEXT_TEMPERATURE",
         "TEXT_MAX_OUTPUT_TOKENS",
@@ -260,18 +261,20 @@ def test_config_loads_chat_defaults_and_env_overrides(tmp_path, monkeypatch):
     assert default_cfg.chat_model == "gemini-3.5-flash"
     assert default_cfg.chat_max_output_tokens == 65536
     assert default_cfg.chat_temperature is None
+    assert default_cfg.chat_max_tool_rounds == 12
     assert default_cfg.chat_pricing()["input_usd_per_1m"] == pytest.approx(0.30)
     assert default_cfg.chat_pricing()["output_usd_per_1m"] == pytest.approx(2.50)
 
     env_path = tmp_path / ".env"
     env_path.write_text(
-        "CHAT_MODEL=gemini-2.5-pro\nCHAT_TEMPERATURE=0.3\nCHAT_MAX_OUTPUT_TOKENS=8192\n",
+        "CHAT_MODEL=gemini-2.5-pro\nCHAT_TEMPERATURE=0.3\nCHAT_MAX_OUTPUT_TOKENS=8192\nCHAT_MAX_TOOL_ROUNDS=18\n",
         encoding="utf-8",
     )
     override_cfg = Config.load(env_path=env_path)
     assert override_cfg.chat_model == "gemini-2.5-pro"
     assert override_cfg.chat_temperature == pytest.approx(0.3)
     assert override_cfg.chat_max_output_tokens == 8192
+    assert override_cfg.chat_max_tool_rounds == 18
 
 
 def test_config_chat_falls_back_to_text_when_chat_section_missing(tmp_path, monkeypatch):
@@ -280,6 +283,7 @@ def test_config_chat_falls_back_to_text_when_chat_section_missing(tmp_path, monk
         "CHAT_MODEL",
         "CHAT_TEMPERATURE",
         "CHAT_MAX_OUTPUT_TOKENS",
+        "CHAT_MAX_TOOL_ROUNDS",
         "TEXT_MODEL",
         "TEXT_TEMPERATURE",
         "TEXT_MAX_OUTPUT_TOKENS",
